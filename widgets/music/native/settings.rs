@@ -9,6 +9,13 @@ impl State {
     }
     pub(super) fn settings_rows(&self) -> Vec<Row> {
         vec![
+            Row::section("Audio Source"),
+            Row::choices(205, "Playback source", &self.config.source, vec![
+                Choice::new("auto", "Auto detect", None),
+                Choice::new("smtc", "Universal Media / Spotify", None),
+                Choice::new("ytmusic", "YouTube Music", None),
+            ]),
+            Row::note("Auto detects active playback from Spotify, VLC, Windows Media, or YouTube Music."),
             Row::section("Account"),
             Row::accent_button(204, if self.playback.signed_in { "Sign out of YouTube Music" } else { "Sign in to YouTube Music" }, 0x0000ff),
             Row::note(if self.playback.signed_in { "Sign out clears the session only in Music's dedicated browser profile." } else { "Sign in in the browser, close it, then press Play to reconnect." }),
@@ -96,6 +103,10 @@ impl State {
             }
             (201, Value::Choice(value)) if model::DESIGNS.contains(&value.as_str()) => {
                 self.config.design = value
+            }
+            (205, Value::Choice(value)) if model::SOURCES.contains(&value.as_str()) => {
+                self.config.source = value;
+                self.apply_source_switch();
             }
             (202, Value::Bool(value)) => {
                 self.config.queue = value;

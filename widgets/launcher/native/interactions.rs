@@ -4,6 +4,27 @@ use crate::motion::{Drag, Landing, Point};
 pub(super) const MOTION_TIMER: usize = 3;
 pub(super) const LAUNCH_TIMER: usize = 4;
 pub(super) const CARET_TIMER: usize = 5;
+unsafe fn is_desktop_or_shell_window(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return true;
+    }
+    if hwnd == GetDesktopWindow() || hwnd == GetShellWindow() {
+        return true;
+    }
+    let mut class_name = [0u16; 64];
+    let len = GetClassNameW(hwnd, class_name.as_mut_ptr(), class_name.len() as i32);
+    if len > 0 {
+        let name = String::from_utf16_lossy(&class_name[..len as usize]);
+        if matches!(
+            name.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 impl App {
     pub(super) unsafe fn adaptive_ink(
         &mut self,
@@ -93,11 +114,43 @@ impl App {
                 .map(|i| self.dock.items[*i].id.clone())
                 .or_else(|| (pos == visible.len()).then(|| "__add".into()))
         });
-        self.motion.hover(id, p, self.now());
-        self.arm_motion(hwnd);
-        if hover_changed {
+        if self.dock.effective_magnification() {
+            self.motion.magnification_scale = self.dock.magnification_scale;
+            self.motion.magnification_profile = self.dock.magnification_profile;
+            let columns = self.columns(hwnd);
+            let cell = (self.dimensions(hwnd).0 - 26) as f32 / columns as f32;
+            let row = self.row_height() as f32;
+            let top = self.grid_top() as f32;
+            let total = visible.len()
+                + usize::from(self.query.trim().is_empty() && self.group_selection.is_none());
+            let layout: Vec<_> = (0..total)
+                .map(|pos| {
+                    let item_id = visible
+                        .get(pos)
+                        .map_or_else(|| "__add".into(), |i| self.dock.items[*i].id.clone());
+                    let point = [
+                        16.0 + (pos % columns) as f32 * cell,
+                        top + (pos / columns) as f32 * row,
+                    ];
+                    (item_id, point)
+                })
+                .collect();
+            let pointer_opt = if p[0] > -500. && p[1] > -500. {
+                Some(p)
+            } else {
+                None
+            };
+            self.motion
+                .hover_magnified(pointer_opt, &layout, cell, now, self.dock.effective_screen_edge());
+            self.motion.hovered = id;
             InvalidateRect(hwnd, null(), 0);
+        } else {
+            self.motion.hover(id, p, self.now());
+            if hover_changed {
+                InvalidateRect(hwnd, null(), 0);
+            }
         }
+        self.arm_motion(hwnd);
     }
     pub(super) unsafe fn pointer_down(&mut self, hwnd: HWND, pos: usize, p: Point) {
         let visible = self.visible(hwnd);
@@ -324,6 +377,7 @@ impl App {
         if !self.scroll.moving(now) && self.tile_drag.is_none() && self.hover.is_none() && self.pointer[0] >= 0. {
             self.hover_tile(hwnd, self.pointer);
         }
+        self.sync_auto_hide_position(hwnd, now);
         let active = self.motion.tick(now)
             || self.scroll.moving(now)
             || self.tile_drag.as_ref().is_some_and(|d| d.active)
@@ -337,6 +391,156 @@ impl App {
         }
         if active || resized || !timer_active {
             InvalidateRect(hwnd, null(), 0);
+        }
+    }
+    pub(super) unsafe fn revealed_rect(&self, hwnd: HWND) -> RECT {
+        let (w, h) = self.dimensions(hwnd);
+        let width = self.px(w);
+        let height = self.px(h);
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(monitor, &mut info);
+        let pos = if self.dock.auto_hide || self.dock.intelli_hide {
+            self.dock.edge_position(info.rcWork, width, height)
+        } else {
+            self.dock
+                .position
+                .unwrap_or_else(|| self.dock.edge_position(info.rcWork, width, height))
+        };
+        RECT {
+            left: pos[0],
+            top: pos[1],
+            right: pos[0] + width,
+            bottom: pos[1] + height,
+        }
+    }
+    pub(super) unsafe fn should_hide(&self, hwnd: HWND) -> bool {
+        if !self.dock.auto_hide && !self.dock.intelli_hide {
+            return false;
+        }
+        if (!self.settings.hwnd.is_null() && IsWindowVisible(self.settings.hwnd) != 0)
+            || self.popup.is_some()
+            || self.tile_drag.as_ref().is_some_and(|d| d.active)
+            || self.resize_drag.is_some()
+        {
+            return false;
+        }
+
+        let mut pt: POINT = zeroed();
+        GetCursorPos(&mut pt);
+        let mut cur_rect: RECT = zeroed();
+        GetWindowRect(hwnd, &mut cur_rect);
+
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(monitor, &mut info);
+
+        let at_edge = match self.dock.effective_screen_edge() {
+            crate::model::ScreenEdge::Bottom => {
+                pt.y >= (info.rcWork.bottom - 6).max(cur_rect.top)
+                    && pt.x >= cur_rect.left
+                    && pt.x <= cur_rect.right
+            }
+            crate::model::ScreenEdge::Top => {
+                pt.y <= (info.rcWork.top + 6).min(cur_rect.bottom)
+                    && pt.x >= cur_rect.left
+                    && pt.x <= cur_rect.right
+            }
+            crate::model::ScreenEdge::Left => {
+                pt.x <= (info.rcWork.left + 6).min(cur_rect.right)
+                    && pt.y >= cur_rect.top
+                    && pt.y <= cur_rect.bottom
+            }
+            crate::model::ScreenEdge::Right => {
+                pt.x >= (info.rcWork.right - 6).max(cur_rect.left)
+                    && pt.y >= cur_rect.top
+                    && pt.y <= cur_rect.bottom
+            }
+        };
+
+        if PtInRect(&cur_rect, pt) != 0 || at_edge {
+            return false;
+        }
+
+        if self.dock.auto_hide {
+            return true;
+        }
+
+        if self.dock.intelli_hide {
+            let fg = GetForegroundWindow();
+            if !fg.is_null() && fg != hwnd && fg != self.settings.hwnd {
+                if !is_desktop_or_shell_window(fg) && IsWindowVisible(fg) != 0 && IsIconic(fg) == 0 {
+                    let mut fg_rect: RECT = zeroed();
+                    GetWindowRect(fg, &mut fg_rect);
+                    let revealed = self.revealed_rect(hwnd);
+                    let mut dest: RECT = zeroed();
+                    if IntersectRect(&mut dest, &revealed, &fg_rect) != 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        false
+    }
+    pub(super) unsafe fn check_auto_hide(&mut self, hwnd: HWND) {
+        if !self.dock.effective_auto_hide() && !self.dock.effective_intelli_hide() {
+            return;
+        }
+        let now = self.now();
+        let target = if self.should_hide(hwnd) { 1.0 } else { 0.0 };
+        if (self.motion.hide_offset.target_value() - target).abs() > 0.001 {
+            self.motion
+                .hide_offset
+                .target(target, now, 220., crate::motion::MOVE);
+            self.arm_motion(hwnd);
+        }
+    }
+    pub(super) unsafe fn sync_auto_hide_position(&mut self, hwnd: HWND, now: f64) {
+        if !self.dock.effective_auto_hide()
+            && !self.dock.effective_intelli_hide()
+            && self.motion.hide_offset.sample(now) <= 0.0001
+        {
+            return;
+        }
+        let progress = self.motion.hide_offset.sample(now);
+        let revealed = self.revealed_rect(hwnd);
+        let w = revealed.right - revealed.left;
+        let h = revealed.bottom - revealed.top;
+        let edge_peek = (4. * self.dpi).round() as i32;
+        let margin = 10;
+        let (x, y) = match self.dock.effective_screen_edge() {
+            crate::model::ScreenEdge::Bottom => {
+                let dy = (((h + margin - edge_peek) as f32) * progress).round() as i32;
+                (revealed.left, revealed.top + dy)
+            }
+            crate::model::ScreenEdge::Top => {
+                let dy = (((h + margin - edge_peek) as f32) * progress).round() as i32;
+                (revealed.left, revealed.top - dy)
+            }
+            crate::model::ScreenEdge::Left => {
+                let dx = (((w + margin - edge_peek) as f32) * progress).round() as i32;
+                (revealed.left - dx, revealed.top)
+            }
+            crate::model::ScreenEdge::Right => {
+                let dx = (((w + margin - edge_peek) as f32) * progress).round() as i32;
+                (revealed.left + dx, revealed.top)
+            }
+        };
+        let mut cur_rect: RECT = zeroed();
+        GetWindowRect(hwnd, &mut cur_rect);
+        if cur_rect.left != x || cur_rect.top != y {
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE,
+            );
         }
     }
     pub(super) unsafe fn paint_item(
@@ -361,7 +565,12 @@ impl App {
         p.text = ink;
         p.muted = muted;
         if let Some(Icon::Image(source)) = self.icons.get(&item.id) {
-            let px = (self.dock.icon_size as f32 * self.dpi * 1.12).ceil() as u32;
+            let max_mag = if self.dock.effective_magnification() {
+                self.dock.magnification_scale.max(1.5)
+            } else {
+                1.12
+            };
+            let px = (self.dock.icon_size as f32 * self.dpi * max_mag).ceil() as u32;
             let key = (source.identity(), px);
             if self
                 .scaled_icons
@@ -547,9 +756,19 @@ impl App {
             canvas.glass_surface(r, 20., 48, self.dock.light);
         }
         let size = self.dock.icon_size as f32 * if ghost { 1. } else { scale };
-        let center = (r[0] + r[2]) / 2.;
-        let y = r[1] + 8. + lift + (self.dock.icon_size as f32 - size) / 2.;
-        let icon_rect = [center - size / 2., y, center + size / 2., y + size];
+        let (icon_x, icon_y) = match self.dock.effective_screen_edge() {
+            crate::model::ScreenEdge::Left | crate::model::ScreenEdge::Right => {
+                let center_x = (r[0] + r[2]) / 2. + lift;
+                let cy = r[1] + 8. + (self.dock.icon_size as f32 - size) / 2.;
+                (center_x - size / 2., cy)
+            }
+            crate::model::ScreenEdge::Bottom | crate::model::ScreenEdge::Top => {
+                let center_x = (r[0] + r[2]) / 2.;
+                let cy = r[1] + 8. + lift + (self.dock.icon_size as f32 - size) / 2.;
+                (center_x - size / 2., cy)
+            }
+        };
+        let icon_rect = [icon_x, icon_y, icon_x + size, icon_y + size];
         if let Some((pad, shadow)) = self.icon_shadows.get(&item.id) {
             let px = (self.dock.icon_size as f32 * self.dpi * 1.12).ceil();
             let spread = *pad as f32 / px * size;

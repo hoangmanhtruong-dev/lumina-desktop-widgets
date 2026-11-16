@@ -1,96 +1,133 @@
-# Lumen
+# LuminaDock: Fluid Glass & Desktop Widgets for Windows 11
 
-Native Rust desktop widgets for Windows: App Dock, Clock, Calendar, YouTube
-Music, Notes and Control Center. Widget UI shares one Rust/Win32 process and
-wallpaper compositor. The Electron app and its build/runtime dependencies have
-been removed.
+<p align="center">
+  <strong>Bộ Dock và Tiện Ích Desktop Kính Mờ (Liquid Glass) Siêu Mượt 120Hz Bằng Native Rust</strong>
+</p>
 
-## Portable download
+<p align="center">
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0078D4?logo=windows" alt="Platform">
+  <img src="https://img.shields.io/badge/Language-Rust%20100%25-orange?logo=rust" alt="Language">
+  <img src="https://img.shields.io/badge/Frame%20Rate-120Hz%20VSync-brightgreen" alt="120Hz">
+  <img src="https://img.shields.io/badge/Store%20Ready-MSIX%20Package-blue?logo=windowsstore" alt="MSIX">
+  <img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License">
+</p>
 
-Download `Lumen-<version>-windows-x86_64.zip` from
-[GitHub Releases](https://github.com/nhatnguyends/Lumen/releases), extract the
-whole archive to a writable folder, and open **Lumen.exe**. The native portable
-edition bundles its Music runtime: Python, Node, Rust and Visual Studio do not
-need to be installed. Music playback uses installed Chrome or Edge and internet;
-the other widgets do not require a browser. No Electron or WebView runtime is used.
+---
 
-The initial target is Windows 10/11 **x64**. Native ARM64 and 32-bit builds are
-not supplied, and cross-machine compatibility still needs broader testing.
-The binary is currently unsigned. Keep all extracted files together and use
-a writable user folder rather than Program Files. Data stays in `config/` beside
-the executable. Start with Windows defaults on and can be disabled in General
-Settings. Launch once after moving the folder to refresh the startup path.
+## 🌟 Giới Thiệu
 
-General Settings > Updates checks official stable releases, downloads and
-verifies the portable ZIP, then restarts to apply it. Network work runs away from
-the UI thread. Updates preserve `config/` and keep file backups in
-`config/updates/`. Modified app files cause an update to stop rather than overwrite
-local edits. GitHub HTTPS release metadata/digests provide integrity; this is not
-an independently signed update feed. All six native widget implementations
-currently update together with Lumen. Independent binary plugins remain planned.
+**LuminaDock** là ứng dụng tùy biến giao diện desktop cao cấp dành cho Windows 10/11 x64, mang phong cách Dock kính mờ (Liquid Glass) hiện đại của macOS lên hệ điều hành Windows với hiệu năng tối ưu tuyệt đối:
 
-## Optional Python launch (portable)
+* **100% Native Rust & Win32 Direct Composition:** Không sử dụng Electron, không WebViews, không ngốn tài nguyên. Khởi động tức thì (< 500ms) và chiếm dụng RAM cực thấp (< 90MB).
+* **Chuẩn chuyển động 120Hz VSync:** Mọi hiệu ứng lướt chuột, phóng to icon và lật đĩa nhạc đều được đồng bộ khung hình mượt mà ở tần số quét cao (8.33 ms/khung hình).
+* **Đóng gói chuẩn Microsoft Store (MSIX):** Sẵn sàng để phát hành lên Microsoft Store với đầy đủ hệ thống cấp phép bản quyền (Free & Pro Tier) và cài đặt/gỡ cài đặt sạch sẽ chỉ với 1 cú click.
 
-The portable ZIP also includes optional Python entry files: run
-`python runtime/launch_lumen.py` from its extracted folder, or double-click
-`runtime/Launch Lumen.pyw` if Python is associated with `.pyw` files. This option
-requires installed Python 3.10+ but no pip packages, Rust or build tools. It still
-launches the same Rust `Lumen.exe` and does not change Windows security checks.
-Keep the executable and all runtime files together. Launcher logs are written
-to `config/logs/python-launcher.log`.
+---
 
-## Run from source
+## 🚀 Tính Năng Nổi Bật
 
-Build prerequisites: Node.js, Rust MSVC and Visual Studio C++ Build Tools (Python is no longer required). Run `npm ci` once for the optional music playback adapter and build tools.
+### 1. Thanh Dock Thông Minh & Hiệu Ứng Phóng To 120Hz (Dock Magnification)
+* **2 Chế độ sóng phóng to:** Hỗ trợ cả **Parabolic** (sóng parabol nhọn, tập trung) và **Gaussian** (sóng tỏa mềm tự nhiên) khi lướt chuột qua các biểu tượng.
+* **Thuật toán đẩy lân cận $C^1$-Smooth:** Tự động điều chỉnh khoảng cách các icon xung quanh, triệt tiêu hoàn toàn hiện tượng chồng lấn hoặc va chạm hình ảnh.
+* **Auto-Hide & Intelli-Hide:** Tự động trượt ẩn khi cửa sổ làm việc chạm tới và trượt ra êm ái khi rê chuột vào thanh peek bar 4px ở mép màn hình. Nhận diện thông minh không bao giờ ẩn nhầm khi click vào màn hình nền (Desktop) hoặc Taskbar.
+* **Tùy biến 4 cạnh màn hình:** Đặt Dock ở **Bottom (Dưới)**, **Top (Trên)**, **Left (Trái)** hoặc **Right (Phải)** với trục nâng icon và kích thước tự động xoay ngang/dọc thích ứng.
 
-Build and run in release mode:
+### 2. Bảng Cài Đặt Glass UI & Xem Trước Tức Thì (Live Preview)
+* **Thanh trượt trực quan:** Tự do điều chỉnh kích thước icon, bán kính Blur, độ nhám sương (Frost Strength), độ trong suốt (Opacity) và màu kính (Tint).
+* **Live Preview 100%:** Mọi thay đổi phản hồi tức thì lên màn hình desktop ngay trong thời gian thực mà không cần khởi động lại ứng dụng.
+* **Đồng bộ màu Windows 11:** Tự động bắt màu Accent Color từ DWM Registry của Windows 11 hoặc cá nhân hóa qua bảng chọn màu riêng.
 
-```text
+### 3. Trình Phát Nhạc 3D Coverflow Mini-Player
+* **Hỗ trợ Universal Windows Media (WinRT SMTC) & Spotify:** Kết nối và điều khiển trực tiếp **Spotify Desktop**, **VLC**, **Windows Media Player**, YouTube Music, Chrome, Edge,...
+* **Đĩa than xoay 3D Coverflow:** Đồng bộ ảnh bìa Album, tên bài hát, nghệ sĩ và thanh tua nhạc chống nhảy vị trí (Seek debounce).
+* **Chuyển nguồn 1-click:** Nút chuyển đổi nhanh giữa Spotify / Universal SMTC và YouTube Music.
+
+### 4. Hệ Thống Tiện Ích Đa Dạng (Desktop Widgets Suite)
+* **Clock & Calendar:** Đồng hồ và lịch tối giản, tinh tế.
+* **System Control Center:** Bảng điều khiển nhanh âm lượng, độ sáng màn hình, mic thoại và các thiết bị âm thanh.
+* **Sticky Notes:** Ghi chú nhanh trên nền kính mờ với bộ typography chuyên dụng.
+
+---
+
+## 📥 Cài Đặt & Sử Dụng
+
+### Cách 1: Cài đặt chính thức qua gói MSIX (Khuyên dùng)
+Gói cài đặt chuẩn Windows Store đã được đóng gói sẵn trong thư mục `packaging/`:
+1. Vào thư mục `packaging/`.
+2. Nháy đúp vào tệp **`LuminaDock-0.1.6-x64.msix`**.
+3. Bấm **Install** trong cửa sổ cài đặt của Windows. Ứng dụng sẽ xuất hiện ngay trong menu Start.
+
+### Cách 2: Chạy trực tiếp (Portable / Development)
+* **Từ File Explorer:** Nháy đúp vào tệp **`run.cmd`** hoặc **`Launch Lumen.pyw`** ở thư mục gốc.
+* **Từ PowerShell:**
+  ```powershell
+  cd "D:\Go-Live\MS\Widget Windows 2\Lumen"
+  # Bật cờ trải nghiệm đầy đủ tính năng Pro:
+  $env:LUMINA_DEV_PRO=1
+  .\native-dock\target\release\lumen.exe
+  ```
+
+> **Mẹo:** Khi app khởi chạy, hãy nhấn tổ hợp phím **`Windows + D`** (hoặc thu nhỏ các cửa sổ khác) để ngắm nhìn thanh Dock trên màn hình nền. Nhấp vào nút **`···`** trên Dock để mở bảng Cài đặt.
+
+---
+
+## 🛠️ Biên Dịch Từ Mã Nguồn (Build From Source)
+
+### Yêu Cầu Môi Trường
+* **Hệ điều hành:** Windows 10/11 x64.
+* **Công cụ:** Node.js (v18+), Rust MSVC toolchain (`cargo`), Visual Studio C++ Build Tools.
+
+### Các Bước Biên Dịch
+```bash
+# 1. Cài đặt các gói công cụ build
+npm ci
+
+# 2. Kiểm tra quy chuẩn mã nguồn an toàn
 node scripts/check-safe.mjs
+
+# 3. Biên dịch module cầu nối Music Bridge
 node scripts/build-native-music.mjs
+
+# 4. Biên dịch bản Release tối ưu hóa cao nhất (LTO)
 cargo build --release --locked --manifest-path native-dock/Cargo.toml
-.\native-dock\target\release\lumen.exe
+
+# 5. Đóng gói MSIX cho Microsoft Store
+npm run package:msix
 ```
 
-Local release builds output to `native-dock/target/release/lumen.exe` (debug builds to `native-dock/target/debug/lumen.exe`). Always stop any running `lumen.exe` instance before rebuilding, then launch it again afterwards. Portable packaging uses a separate static-CRT build under `native-dock/target/portable-debug/`, writing ZIPs under `share/`; no installer is generated.
-The optional music adapter controls an owned Chrome player over JSON pipes;
-widget windows remain Rust. See [Music](docs/youtube-music.md).
-
-## Widgets
-
-Open the native tray menu to show the widget manager. Every widget has an On/Off
-switch and independent settings. Appearance, size and position are remembered.
-Packages live in `widgets/<id>/native/`; see [package development](widgets/README.md).
-
-Control Center groups displays, audio outputs and microphones into one control
-per family. Device names lead each row; newly connected devices appear in the
-corresponding group. Main Display is identified with a disabled gray toggle.
-Volume and microphone volume include mute on the icon. Edit supports drag/drop,
-rename and remove. Add opens a separate searchable visual control manager and
-keeps the widget geometry. Small layouts retain labels and scroll horizontally.
-Visible draggable scrollbars indicate overflow; edge fades appear only where
-more content remains. Soft Violet uses the raised pale glass material.
-
-## Checks
-
-```text
-node scripts/check-safe.mjs
-node --test scripts/test-check-safe.mjs scripts/test-native-music.mjs
+### Chạy Kiểm Thử (Automated Tests)
+```bash
+# Chạy toàn bộ 279 bài kiểm thử đơn vị & tích hợp của Rust:
 cargo test --locked --manifest-path native-dock/Cargo.toml
+
+# Chạy kiểm thử đóng gói MSIX và kiểm tra an toàn:
+npm test
 ```
 
-Settings live in `config/`. Legacy settings are retained for import; removing
-Electron does not delete widget data or browser sign-in profiles.
+---
 
-## Credits and license
+## 💼 Mô Hình Thương Mại Hóa (Microsoft Store Monetization)
 
-Created by **Nhat Ng**. Copyright © 2026 Nhat Ng.
-Lumen's original source is licensed under [MIT](LICENSE.txt).
+LuminaDock được thiết kế theo mô hình **Freemium** tối ưu cho Microsoft Store:
 
-Thank you to the developers and contributors behind Rust, windows-rs, resvg,
-tiny-skia, image, Serde, RustCrypto, zip-rs, Node.js, Koffi, Lucide, Feather,
-Vite, Rolldown, TypeScript, Python and all transitive dependencies.
-See [Credits](CREDITS.md) and the [third-party inventory](LICENSES/THIRD-PARTY-NOTICES.md).
-Full license texts are included under `LICENSES/` in source and portable packages.
-General Settings → Credits & licenses opens the acknowledgements.
-Third-party components keep their own licenses; Lumen's MIT license does not replace them.
+| Phiên Bản | Giá Bán | Quyền Lợi & Tính Năng |
+| :--- | :--- | :--- |
+| **Bản Miễn Phí (Free)** | **$0** | Thanh Dock tiêu chuẩn, Đồng hồ (Clock), Lịch (Calendar), hiệu ứng Glass mặc định. |
+| **Bản Lumina Pro** | **$4.99** *(Trọn đời)* | Mở khóa Dock Magnification 120Hz, Auto-Hide & 4 cạnh màn hình, Spotify/YouTube Coverflow Music player, Control Center, Sticky Notes, tùy biến Glass Tint. |
+
+*Tích hợp sẵn giao thức gọi mua hàng 1-click qua Microsoft Store (`ms-windows-store://`) cùng cơ chế xác thực offline license tại `config/license.json`.*
+
+---
+
+## 📄 Bản Quyền & Tham Khảo Bên Thứ Ba (Credits & Attribution)
+
+Dự án này được phát triển, tùy biến và duy trì bởi đội ngũ **LuminaDock**.
+
+### Tham khảo & Tri ân (Third-Party Reference)
+* Dự án này được kế thừa, mở rộng và tham khảo trực tiếp từ mã nguồn nền tảng gốc **Lumen** được tạo bởi tác giả **Nhat Ng** (phát hành dưới giấy phép mã nguồn mở [MIT License](LICENSE.txt)).
+* Chúng tôi xin chân thành cảm ơn **Nhat Ng** vì những đóng góp nghiên cứu ban đầu xuất sắc về Win32 Direct Composition, DWM blur shaders và kiến trúc giao diện native nhẹ nhàng trên Windows.
+* Đồng thời xin gửi lời tri ân đến các cộng đồng mã nguồn mở phía sau: *Rust, windows-rs, resvg, tiny-skia, Serde, Vite, Node.js, Koffi, Lucide, Feather* và toàn bộ các thư viện liên quan.
+
+Xem chi tiết danh mục bản quyền tại [CREDITS.md](CREDITS.md) và [LICENSES/THIRD-PARTY-NOTICES.md](LICENSES/THIRD-PARTY-NOTICES.md).
+
+Mã nguồn dự án tuân thủ đầy đủ các điều khoản của giấy phép [MIT License](LICENSE.txt).

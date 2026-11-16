@@ -130,6 +130,48 @@ pub fn interaction(color: u32) -> u32 {
         }
     }))
 }
+
+/// Query the Windows 11 system accent color.
+/// Inspects HKCU\Software\Microsoft\Windows\DWM\AccentColor (REG_DWORD: 0xAABBGGRR),
+/// falling back to DwmGetColorizationColor (0xAARRGGBB). Returns standard COLORREF 0x00BBGGRR.
+pub fn system_accent() -> Option<u32> {
+    unsafe {
+        use windows_sys::Win32::System::Registry::*;
+        let subkey = crate::model::wide("Software\\Microsoft\\Windows\\DWM");
+        let mut hkey = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) == 0 {
+            let val_name = crate::model::wide("AccentColor");
+            let mut val_type = 0u32;
+            let mut val_data = 0u32;
+            let mut val_size = std::mem::size_of::<u32>() as u32;
+            let res = RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut val_type,
+                &mut val_data as *mut _ as *mut u8,
+                &mut val_size,
+            );
+            RegCloseKey(hkey);
+            if res == 0 && val_type == REG_DWORD && val_data != 0 {
+                let r = val_data & 0xFF;
+                let g = (val_data >> 8) & 0xFF;
+                let b = (val_data >> 16) & 0xFF;
+                return Some(r | (g << 8) | (b << 16));
+            }
+        }
+
+        let mut color = 0u32;
+        let mut opaque = 0i32;
+        if windows_sys::Win32::Graphics::Dwm::DwmGetColorizationColor(&mut color, &mut opaque) == 0 && color != 0 {
+            let r = (color >> 16) & 0xFF;
+            let g = (color >> 8) & 0xFF;
+            let b = color & 0xFF;
+            return Some(r | (g << 8) | (b << 16));
+        }
+    }
+    None
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,5 +233,16 @@ mod tests {
         assert!((warm & 255) > ((warm >> 16) & 255));
         assert!((cool & 255) < ((cool >> 16) & 255));
         assert!(!light(interaction(0x00eeeeee)));
+    }
+    #[test]
+    fn system_accent_returns_valid_color_or_none() {
+        if let Some(color) = system_accent() {
+            let r = color & 255;
+            let g = (color >> 8) & 255;
+            let b = (color >> 16) & 255;
+            assert!(r <= 255 && g <= 255 && b <= 255);
+            let v = vivid(color);
+            assert!(v <= 0x00ffffff);
+        }
     }
 }

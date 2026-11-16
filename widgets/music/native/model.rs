@@ -9,12 +9,14 @@ pub const DESIGNS: [&str; 5] = [
     "orbit",
     "disc",
 ];
+pub const SOURCES: [&str; 3] = ["auto", "ytmusic", "smtc"];
 pub const MIN_SIZE: [i32; 2] = [168, 104];
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Config {
     pub version: u32,
     pub design: String,
+    pub source: String,
     pub position: Option<[i32; 2]>,
     pub size: [i32; 2],
     pub floating: bool,
@@ -32,6 +34,7 @@ impl Default for Config {
         Self {
             version: 1,
             design: "coverflow".into(),
+            source: "auto".into(),
             position: None,
             size: [491, 479],
             floating: false,
@@ -76,6 +79,12 @@ impl Config {
         if matches!(config.design.as_str(), "sleeve" | "lumen" | "sky") {
             config.design = "compact".into();
         }
+        if matches!(config.source.as_str(), "spotify" | "media" | "universal") {
+            config.source = "smtc".into();
+        }
+        if !SOURCES.contains(&config.source.as_str()) {
+            config.source = "auto".into();
+        }
         if let Some(palette) = crate::surface::normalize(&config.palette) {
             config.palette = palette;
         }
@@ -85,6 +94,7 @@ impl Config {
     pub fn validate(&mut self) -> Result<(), String> {
         if self.version != 1
             || !DESIGNS.contains(&self.design.as_str())
+            || !SOURCES.contains(&self.source.as_str())
             || !self.opacity.is_finite()
             || !self.tint.is_finite()
             || !self.frost_strength.is_finite()
@@ -155,6 +165,7 @@ pub struct Playback {
     pub can_seek: bool,
     pub queue: Vec<Track>,
     pub error: Option<String>,
+    pub source: String,
 }
 pub fn time(seconds: f64) -> String {
     let seconds = if seconds.is_finite() {
@@ -265,6 +276,30 @@ mod tests {
         fs::write(&own, "{broken").unwrap();
         assert!(Config::load(&root).is_err());
         assert_eq!(fs::read_to_string(&own).unwrap(), "{broken");
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn config_source_validation_and_backward_compatibility() {
+        let mut c = Config::default();
+        assert_eq!(c.source, "auto");
+        for valid in ["auto", "ytmusic", "smtc"] {
+            c.source = valid.into();
+            assert!(c.validate().is_ok());
+        }
+        for invalid in ["unknown", "spotify_invalid", ""] {
+            c.source = invalid.into();
+            assert!(c.validate().is_err());
+        }
+        let root = std::env::temp_dir().join(format!("lumen-music-src-{}", std::process::id()));
+        fs::create_dir_all(root.join("config")).unwrap();
+        // Legacy file without source
+        fs::write(root.join("config/native-music.json"), br#"{"version":1,"design":"coverflow"}"#).unwrap();
+        let loaded = Config::load(&root).unwrap();
+        assert_eq!(loaded.source, "auto");
+        // File with spotify alias
+        fs::write(root.join("config/native-music.json"), br#"{"version":1,"design":"coverflow","source":"spotify"}"#).unwrap();
+        let loaded = Config::load(&root).unwrap();
+        assert_eq!(loaded.source, "smtc");
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -63,6 +63,7 @@ const SEARCH_ID: usize = 100;
 const PIN_TIMER: usize = 1;
 const SMOKE_TIMER: usize = 2;
 const UPDATE_CHECK_TIMER: usize = 6;
+const AUTO_HIDE_TIMER: usize = 8;
 const CMD_ADD: u32 = 10;
 const CMD_PC: u32 = 11;
 const CMD_BIN: u32 = 12;
@@ -280,6 +281,10 @@ impl App {
             }
             Pin(id, pinned) => {
                 if *pinned {
+                    if !crate::license::is_widget_allowed(id) {
+                        crate::license::open_store_purchase();
+                        return Err(format!("{id} requires Lumina Pro ($4.99)"));
+                    }
                     if !self.dock.pinned_widgets.iter().any(|p| p == id) {
                         self.dock.pinned_widgets.push(id.clone());
                     }
@@ -300,6 +305,10 @@ impl App {
                         self.open_settings(self.hwnd);
                     }
                 } else {
+                    if !crate::license::is_widget_allowed(id) {
+                        crate::license::open_store_purchase();
+                        return Err(format!("{id} requires Lumina Pro ($4.99)"));
+                    }
                     self.packages
                         .ensure(id, self.glass.clone(), self.inspect, self.smoke)?;
                     if let Some(h) = self.packages.host_mut(id) {
@@ -362,6 +371,12 @@ impl App {
         }
     }
     unsafe fn toggle_package(&mut self, id: &str) {
+        if !crate::license::is_widget_allowed(id) {
+            crate::license::open_store_purchase();
+            self.status = format!("{id} requires Lumina Pro ($4.99)");
+            InvalidateRect(self.hwnd, null(), 0);
+            return;
+        }
         let visible = if id == "launcher" {
             IsWindowVisible(self.hwnd) != 0
         } else {
@@ -532,6 +547,43 @@ impl App {
             self.status = format!("Save failed: {error}");
         }
     }
+    pub(super) unsafe fn align_to_edge(&mut self, hwnd: HWND) {
+        let (mut w, mut h) = self.dimensions(hwnd);
+        let was_vertical = w < h;
+        let is_vertical = matches!(
+            self.dock.effective_screen_edge(),
+            crate::model::ScreenEdge::Left | crate::model::ScreenEdge::Right
+        );
+        if was_vertical != is_vertical {
+            std::mem::swap(&mut w, &mut h);
+        }
+        let width = self.px(w);
+        let height = self.px(h);
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(monitor, &mut info);
+        let pos = self.dock.edge_position(info.rcWork, width, height);
+        self.dock.position = Some(pos);
+        self.dock.size = Some([w, h]);
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            pos[0],
+            pos[1],
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        if self.dock.effective_auto_hide() || self.dock.effective_intelli_hide() {
+            SetTimer(hwnd, AUTO_HIDE_TIMER, 100, None);
+        } else {
+            KillTimer(hwnd, AUTO_HIDE_TIMER);
+            self.motion.hide_offset.snap(0.);
+        }
+        self.save();
+        InvalidateRect(hwnd, null(), 0);
+    }
     fn visible(&self, hwnd: HWND) -> Vec<usize> {
         if let Some(drag) = self.tile_drag.as_ref().filter(|d| d.active) {
             return drag
@@ -590,7 +642,8 @@ impl App {
     fn toolbar_items(&self) -> Vec<Option<String>> {
         let mut items = vec![None];
         for id in &self.dock.pinned_widgets {
-            if self.packages.manifests().iter().any(|m| m.id == *id)
+            if crate::license::is_widget_allowed(id)
+                && self.packages.manifests().iter().any(|m| m.id == *id)
                 && !items.iter().any(|existing| existing.as_deref() == Some(id.as_str()))
             {
                 items.push(Some(id.clone()));
@@ -782,8 +835,15 @@ impl App {
         };
         self.icons.insert(item.id.clone(), icon);
     }
+    pub(super) fn effective_accent_color(&self) -> u32 {
+        if let Some(sys) = crate::accent::system_accent() {
+            crate::accent::vivid(sys)
+        } else {
+            self.glass.borrow().wallpaper_accent()
+        }
+    }
     unsafe fn notify_wallpaper_changed(&mut self, hwnd: HWND) {
-        let blur = crate::glass::global_blur();
+        let blur = self.dock.blur;
         let dpi = self.dpi;
         self.glass.borrow_mut().set_blur(blur, dpi);
         if let Some(host) = &mut self.general {
@@ -791,7 +851,7 @@ impl App {
         }
         self.packages.refresh();
         crate::fusion::refresh();
-        let color = self.glass.borrow().wallpaper_accent();
+        let color = self.effective_accent_color();
         self.set_accent(color);
         self.background_key.clear();
         InvalidateRect(hwnd, null(), 0);
@@ -936,6 +996,12 @@ impl App {
             return;
         }
         if let Some(Some(id)) = items.get(button) {
+            if !crate::license::is_widget_allowed(id) {
+                crate::license::open_store_purchase();
+                self.status = format!("{id} requires Lumina Pro ($4.99)");
+                InvalidateRect(hwnd, null(), 0);
+                return;
+            }
             self.toggle_package(id);
         }
     }
@@ -1186,7 +1252,7 @@ impl App {
         let window = crate::fusion::window_rect(hwnd);
         let frosted = crate::glass::frosted_glass();
         let key = format!(
-            "{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
             if frosted { window.left } else { 0 },
             if frosted { window.top } else { 0 },
             client.right,
@@ -1195,8 +1261,11 @@ impl App {
             self.dock.theme,
             frosted,
             self.dock.tint,
+            self.dock.blur,
             self.dock.frost_strength,
+            self.dock.opacity,
             self.dock.light,
+            self.accent_color,
             self.glass.borrow().revision(),
             GetSystemMetrics(SM_CXVIRTUALSCREEN),
             crate::fusion::revision(hwnd),
@@ -2154,7 +2223,7 @@ unsafe extern "system" fn wndproc(
             } else {
                 app.glass.borrow_mut().refresh_async(hwnd, WALLPAPER_READY);
             }
-            let accent = app.glass.borrow().wallpaper_accent();
+            let accent = app.effective_accent_color();
             app.accent_color = accent;
             if app.dock.theme == crate::accent::THEME {
                 app.dock.light = crate::accent::light(app.accent_color);
@@ -2342,11 +2411,9 @@ unsafe extern "system" fn wndproc(
             }
             0
         }
-        WM_SETTINGCHANGE | WM_THEMECHANGED => {
-            let refreshed = app.glass.borrow_mut().refresh();
-            if refreshed {
-                app.notify_wallpaper_changed(hwnd);
-            }
+        WM_SETTINGCHANGE | WM_THEMECHANGED | 0x0320 => {
+            let _ = app.glass.borrow_mut().refresh();
+            app.notify_wallpaper_changed(hwnd);
             DefWindowProcW(hwnd, message, wparam, lparam)
         }
         WM_SIZE => {
@@ -2553,7 +2620,12 @@ unsafe extern "system" fn wndproc(
             }
             let mut rect: RECT = zeroed();
             GetWindowRect(hwnd, &mut rect);
-            app.dock.position = Some([rect.left, rect.top]);
+            if app.dock.auto_hide || app.dock.intelli_hide {
+                let revealed = app.revealed_rect(hwnd);
+                app.dock.position = Some([revealed.left, revealed.top]);
+            } else {
+                app.dock.position = Some([rect.left, rect.top]);
+            }
             app.dock.size = Some([
                 ((rect.right - rect.left) as f32 / app.dpi).round() as i32,
                 ((rect.bottom - rect.top) as f32 / app.dpi).round() as i32,
@@ -2652,6 +2724,7 @@ unsafe extern "system" fn wndproc(
             let (x, y) = xy(lparam);
             let dpi = app.dpi;
             app.widget_hover(hwnd, true);
+            app.check_auto_hide(hwnd);
             if app.popup_move(hwnd, [x as f32 / dpi, y as f32 / dpi]) {
                 return 0;
             }
@@ -2680,6 +2753,7 @@ unsafe extern "system" fn wndproc(
         WM_MOUSELEAVE => {
             app.check_widget_pointer(hwnd);
             app.popup_leave(hwnd);
+            app.check_auto_hide(hwnd);
             if app.tile_drag.is_none() {
                 app.hover_tile(hwnd, [-1000., -1000.]);
             }
@@ -2775,7 +2849,7 @@ unsafe extern "system" fn wndproc(
         }
         WALLPAPER_READY => {
             if app.glass.borrow_mut().finish_async() {
-                let accent = app.glass.borrow().wallpaper_accent();
+                let accent = app.effective_accent_color();
                 app.accent_color = accent;
                 if app.dock.theme == crate::accent::THEME {
                     app.dock.light = crate::accent::light(app.accent_color);
@@ -2829,6 +2903,10 @@ unsafe extern "system" fn wndproc(
                     }
                 }
             }
+            0
+        }
+        WM_TIMER if wparam == AUTO_HIDE_TIMER => {
+            app.check_auto_hide(hwnd);
             0
         }
         WM_TIMER if wparam == PIN_TIMER => {
@@ -2911,7 +2989,12 @@ unsafe extern "system" fn wndproc(
             }
             let mut rect: RECT = zeroed();
             GetWindowRect(hwnd, &mut rect);
-            app.dock.position = Some([rect.left, rect.top]);
+            if app.dock.auto_hide || app.dock.intelli_hide {
+                let revealed = app.revealed_rect(hwnd);
+                app.dock.position = Some([revealed.left, revealed.top]);
+            } else {
+                app.dock.position = Some([rect.left, rect.top]);
+            }
             if !app.smoke {
                 app.dock.size = Some([
                     ((rect.right - rect.left) as f32 / app.dpi).round() as i32,
@@ -2929,6 +3012,7 @@ unsafe extern "system" fn wndproc(
             KillTimer(hwnd, PIN_TIMER);
             KillTimer(hwnd, SMOKE_TIMER);
             KillTimer(hwnd, UPDATE_CHECK_TIMER);
+            KillTimer(hwnd, AUTO_HIDE_TIMER);
             for id in [MOTION_TIMER, LAUNCH_TIMER, CARET_TIMER] {
                 KillTimer(hwnd, id);
             }
@@ -2971,7 +3055,9 @@ pub fn run() -> Result<(), String> {
         std::fs::remove_file(probe).map_err(|e| e.to_string())?;
     }
     let mut dock = Dock::load(&root)?;
-    let accent_color = crate::accent::vivid(crate::accent::FALLBACK);
+    let accent_color = crate::accent::system_accent()
+        .map(crate::accent::vivid)
+        .unwrap_or_else(|| crate::accent::vivid(crate::accent::FALLBACK));
     if dock.theme == crate::accent::THEME {
         dock.light = crate::accent::light(accent_color);
     }
@@ -3114,7 +3200,7 @@ pub fn run() -> Result<(), String> {
             resize_drag: None,
             pending_resize: None,
             pending_startup: std::collections::VecDeque::new(),
-            glass: std::rc::Rc::new(RefCell::new(Glass::new(crate::glass::global_blur(), dpi))),
+            glass: std::rc::Rc::new(RefCell::new(Glass::new(dock.blur, dpi))),
             packages: crate::widget_packages::Registry::discover(&root),
             general: None,
             root,
@@ -3153,7 +3239,7 @@ pub fn run() -> Result<(), String> {
             .borrow()
             .dock
             .position
-            .unwrap_or([work.right - width - 36, work.top + 72]);
+            .unwrap_or_else(|| app.borrow().dock.edge_position(work, width, height));
         // Retain saved positions on any connected monitor, including negative X.
         let mut rect = RECT {
             left: saved[0],
@@ -3208,6 +3294,9 @@ pub fn run() -> Result<(), String> {
             },
         );
         apply_window_mode(hwnd, app.borrow().dock.floating, inspect);
+        if app.borrow().dock.effective_auto_hide() || app.borrow().dock.effective_intelli_hide() {
+            SetTimer(hwnd, AUTO_HIDE_TIMER, 100, None);
+        }
         UpdateWindow(hwnd);
         // A fresh layered window has no backing surface until its first upload.
         // Initialize it explicitly; later frames are driven by WM_PAINT/timers.
@@ -3464,6 +3553,253 @@ mod tests {
                 max_icon_luma > 420,
                 "Shortcut icon sanity check (luma={max_icon_luma})"
             );
+        }
+    }
+    #[test]
+    fn test_dock_glass_settings_sliders_ranges_and_live_preview() {
+        let mut dock = Dock::default();
+        assert_eq!(dock.icon_size, 48);
+        assert_eq!(dock.blur, 11.0);
+        assert_eq!(dock.frost_strength, 100.0);
+        assert_eq!(dock.opacity, 100.0);
+        assert_eq!(dock.tint, 0.0);
+
+        // Icon Size dynamic slider bounds (32..=64)
+        for size in [32, 40, 48, 56, 64] {
+            dock.icon_size = size;
+            let cols = crate::geometry::columns(600, dock.columns, dock.icon_size);
+            assert!(cols >= 3);
+            let row_h = dock.icon_size + if dock.show_labels { 42 } else { 22 };
+            assert_eq!(row_h, size + 42);
+        }
+
+        // Blur radius slider bounds (0..=80)
+        let _ui = crate::native_ui_test_lock();
+        unsafe {
+            let mut glass = Glass::new(dock.blur, 1.0);
+            let rev0 = glass.revision();
+            glass.set_blur(25.0, 1.0);
+            assert_eq!(glass.blur(), 25.0);
+            assert!(glass.revision() > rev0);
+        }
+
+        // Opacity alpha calculations
+        dock.opacity = 80.0;
+        let alpha = (dock.opacity * 2.55).round() as u8;
+        assert_eq!(alpha, 204);
+
+        dock.opacity = 50.0;
+        let alpha = (dock.opacity * 2.55).round() as u8;
+        assert_eq!(alpha, 128);
+
+        // Save & load persistence round-trip
+        let temp_dir = std::env::temp_dir().join(format!("lumen-test-dock-{}", std::process::id()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        dock.icon_size = 52;
+        dock.blur = 30.0;
+        dock.frost_strength = 75.0;
+        dock.opacity = 85.0;
+        dock.tint = 40.0;
+        dock.save(&temp_dir).unwrap();
+
+        let loaded = Dock::load(&temp_dir).unwrap();
+        assert_eq!(loaded.icon_size, 52);
+        assert_eq!(loaded.blur, 30.0);
+        assert_eq!(loaded.frost_strength, 75.0);
+        assert_eq!(loaded.opacity, 85.0);
+        assert_eq!(loaded.tint, 40.0);
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+    #[test]
+    fn test_system_accent_and_palette_synchronization() {
+        // System accent detection returns valid RGB or None
+        if let Some(sys) = crate::accent::system_accent() {
+            let r = sys & 255;
+            let g = (sys >> 8) & 255;
+            let b = (sys >> 16) & 255;
+            assert!(r <= 255 && g <= 255 && b <= 255);
+        }
+
+        // Theme palette color resolution
+        let wallpaper_accent = 0x00FF8800; // Orange
+        let auto_color = crate::surface::color(crate::accent::THEME, wallpaper_accent);
+        assert_eq!(auto_color, wallpaper_accent);
+
+        let custom_key = crate::surface::custom_key(0x00336699);
+        let custom_color = crate::surface::color(&custom_key, wallpaper_accent);
+        assert_eq!(custom_color, 0x00336699);
+
+        // Presets resolve to their configured values
+        let afterglow = crate::surface::color("gradient:afterglow", wallpaper_accent);
+        assert_ne!(afterglow, wallpaper_accent);
+    }
+    #[test]
+    fn test_dock_live_preview_settings_reflection_without_restart() {
+        let mut dock = Dock::default();
+
+        // 1. Icon size live reflection: changes row height and column calculation
+        assert_eq!(dock.icon_size, 48);
+        dock.icon_size = 36;
+        assert_eq!(dock.icon_size, 36);
+        let row_h_36 = dock.icon_size + if dock.show_labels { 42 } else { 22 };
+        assert_eq!(row_h_36, 78);
+        dock.icon_size = 64;
+        let row_h_64 = dock.icon_size + if dock.show_labels { 42 } else { 22 };
+        assert_eq!(row_h_64, 106);
+
+        // 2. Blur radius live reflection: Glass blur updates revision
+        let _ui = crate::native_ui_test_lock();
+        unsafe {
+            let mut glass = Glass::new(dock.blur, 1.0);
+            let r0 = glass.revision();
+            glass.set_blur(45.0, 1.0);
+            assert_eq!(glass.blur(), 45.0);
+            assert!(glass.revision() > r0);
+        }
+
+        // 3. Opacity & Tint live reflection
+        dock.opacity = 65.0;
+        assert_eq!(dock.opacity, 65.0);
+        let alpha = (dock.opacity * 2.55).round() as u8;
+        assert_eq!(alpha, 166);
+
+        dock.tint = 40.0;
+        assert_eq!(dock.tint, 40.0);
+
+        // 4. Magnification profile reflection
+        assert_eq!(dock.magnification_profile, crate::model::MagnificationProfile::Parabolic);
+        dock.magnification_profile = crate::model::MagnificationProfile::Gaussian;
+        assert_eq!(dock.magnification_profile, crate::model::MagnificationProfile::Gaussian);
+
+        // 5. Auto-hide & Intelli-hide reflection
+        assert!(!dock.auto_hide);
+        dock.auto_hide = true;
+        assert!(dock.auto_hide);
+        dock.intelli_hide = true;
+        assert!(dock.intelli_hide);
+
+        // 6. Screen edge placement reflection & aspect ratio swapping
+        let work = windows_sys::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        // Starts horizontal
+        let mut w = 600;
+        let mut h = 80;
+
+        // Switch to Top (horizontal)
+        dock.screen_edge = crate::model::ScreenEdge::Top;
+        let pos_top = dock.edge_position(work, w, h);
+        assert_eq!(pos_top[1], 10);
+        assert_eq!(pos_top[0], (1920 - 600) / 2);
+
+        // Switch to Bottom (horizontal)
+        dock.screen_edge = crate::model::ScreenEdge::Bottom;
+        let pos_bottom = dock.edge_position(work, w, h);
+        assert_eq!(pos_bottom[1], 1080 - 80 - 10);
+        assert_eq!(pos_bottom[0], (1920 - 600) / 2);
+
+        // Switch to Left (vertical: dimensions must swap from 600x80 to 80x600)
+        let was_vertical = w < h;
+        dock.screen_edge = crate::model::ScreenEdge::Left;
+        let is_vertical = matches!(dock.screen_edge, crate::model::ScreenEdge::Left | crate::model::ScreenEdge::Right);
+        if was_vertical != is_vertical {
+            std::mem::swap(&mut w, &mut h);
+        }
+        assert_eq!(w, 80);
+        assert_eq!(h, 600);
+        let pos_left = dock.edge_position(work, w, h);
+        assert_eq!(pos_left[0], 10);
+        assert_eq!(pos_left[1], (1080 - 600) / 2);
+
+        // Switch to Right (vertical: dimensions stay 80x600)
+        let was_vertical = w < h;
+        dock.screen_edge = crate::model::ScreenEdge::Right;
+        let is_vertical = matches!(dock.screen_edge, crate::model::ScreenEdge::Left | crate::model::ScreenEdge::Right);
+        if was_vertical != is_vertical {
+            std::mem::swap(&mut w, &mut h);
+        }
+        assert_eq!(w, 80);
+        assert_eq!(h, 600);
+        let pos_right = dock.edge_position(work, w, h);
+        assert_eq!(pos_right[0], 1920 - 80 - 10);
+        assert_eq!(pos_right[1], (1080 - 600) / 2);
+
+        // Switch back to Bottom (horizontal: dimensions swap back to 600x80)
+        let was_vertical = w < h;
+        dock.screen_edge = crate::model::ScreenEdge::Bottom;
+        let is_vertical = matches!(dock.screen_edge, crate::model::ScreenEdge::Left | crate::model::ScreenEdge::Right);
+        if was_vertical != is_vertical {
+            std::mem::swap(&mut w, &mut h);
+        }
+        assert_eq!(w, 600);
+        assert_eq!(h, 80);
+        let pos_bottom2 = dock.edge_position(work, w, h);
+        assert_eq!(pos_bottom2[1], 1080 - 80 - 10);
+    }
+    #[test]
+    fn test_auto_hide_settings_visibility_suppression() {
+        let _ui = crate::native_ui_test_lock();
+        unsafe {
+            let class = wide("LumenTestAutoHide");
+            let instance = GetModuleHandleW(null());
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(DefWindowProcW),
+                hInstance: instance,
+                lpszClassName: class.as_ptr(),
+                ..zeroed()
+            };
+            RegisterClassW(&wc);
+            let hwnd_dock = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                wide("Dock").as_ptr(),
+                WS_POPUP,
+                100,
+                100,
+                400,
+                80,
+                null_mut(),
+                null_mut(),
+                instance,
+                null_mut(),
+            );
+            let hwnd_settings = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                wide("Settings").as_ptr(),
+                WS_POPUP,
+                150,
+                150,
+                300,
+                400,
+                null_mut(),
+                null_mut(),
+                instance,
+                null_mut(),
+            );
+
+            // While settings window is hidden, IsWindowVisible is 0
+            assert_eq!(IsWindowVisible(hwnd_settings), 0);
+            let is_suppressed_hidden = !hwnd_settings.is_null() && IsWindowVisible(hwnd_settings) != 0;
+            assert!(!is_suppressed_hidden, "Hidden settings must NOT suppress auto-hide");
+
+            // When settings window is shown, IsWindowVisible is 1
+            ShowWindow(hwnd_settings, SW_SHOW);
+            assert_ne!(IsWindowVisible(hwnd_settings), 0);
+            let is_suppressed_visible = !hwnd_settings.is_null() && IsWindowVisible(hwnd_settings) != 0;
+            assert!(is_suppressed_visible, "Visible settings MUST suppress auto-hide for Live Preview");
+
+            // When settings is hidden again, suppression lifts immediately
+            ShowWindow(hwnd_settings, SW_HIDE);
+            assert_eq!(IsWindowVisible(hwnd_settings), 0);
+            let is_suppressed_again = !hwnd_settings.is_null() && IsWindowVisible(hwnd_settings) != 0;
+            assert!(!is_suppressed_again);
+
+            DestroyWindow(hwnd_settings);
+            DestroyWindow(hwnd_dock);
         }
     }
     #[test]

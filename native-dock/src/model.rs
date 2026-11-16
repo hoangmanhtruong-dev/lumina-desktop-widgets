@@ -36,6 +36,39 @@ fn app_kind() -> String {
     "app".into()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenEdge {
+    Bottom,
+    Top,
+    Left,
+    Right,
+}
+impl Default for ScreenEdge {
+    fn default() -> Self {
+        ScreenEdge::Bottom
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MagnificationProfile {
+    Parabolic,
+    Gaussian,
+}
+impl Default for MagnificationProfile {
+    fn default() -> Self {
+        MagnificationProfile::Parabolic
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_magnification_scale() -> f32 {
+    1.4
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Dock {
@@ -59,6 +92,18 @@ pub struct Dock {
     pub theme: String,
     #[serde(default = "default_pinned_widgets")]
     pub pinned_widgets: Vec<String>,
+    #[serde(default = "default_true")]
+    pub magnification: bool,
+    #[serde(default = "default_magnification_scale")]
+    pub magnification_scale: f32,
+    #[serde(default)]
+    pub magnification_profile: MagnificationProfile,
+    #[serde(default)]
+    pub screen_edge: ScreenEdge,
+    #[serde(default)]
+    pub auto_hide: bool,
+    #[serde(default)]
+    pub intelli_hide: bool,
 }
 fn default_pinned_widgets() -> Vec<String> {
     vec!["calendar".into(), "notes".into(), "music".into()]
@@ -84,10 +129,58 @@ impl Default for Dock {
             sync_desktop: true,
             theme: "custom:#3A4C76".into(),
             pinned_widgets: default_pinned_widgets(),
+            magnification: true,
+            magnification_scale: 1.4,
+            magnification_profile: MagnificationProfile::Parabolic,
+            screen_edge: ScreenEdge::Bottom,
+            auto_hide: false,
+            intelli_hide: false,
         }
     }
 }
 impl Dock {
+    pub fn effective_screen_edge(&self) -> ScreenEdge {
+        if crate::license::is_edge_allowed(self.screen_edge) {
+            self.screen_edge
+        } else {
+            ScreenEdge::Bottom
+        }
+    }
+    pub fn effective_magnification(&self) -> bool {
+        self.magnification && crate::license::is_magnification_allowed()
+    }
+    pub fn effective_auto_hide(&self) -> bool {
+        self.auto_hide && crate::license::is_auto_hide_allowed()
+    }
+    pub fn effective_intelli_hide(&self) -> bool {
+        self.intelli_hide && crate::license::is_auto_hide_allowed()
+    }
+    pub fn edge_position(
+        &self,
+        work: windows_sys::Win32::Foundation::RECT,
+        width: i32,
+        height: i32,
+    ) -> [i32; 2] {
+        let margin = 10;
+        match self.screen_edge {
+            ScreenEdge::Bottom => [
+                work.left + (work.right - work.left - width) / 2,
+                (work.bottom - height - margin).max(work.top),
+            ],
+            ScreenEdge::Top => [
+                work.left + (work.right - work.left - width) / 2,
+                work.top + margin,
+            ],
+            ScreenEdge::Left => [
+                work.left + margin,
+                work.top + (work.bottom - work.top - height) / 2,
+            ],
+            ScreenEdge::Right => [
+                (work.right - width - margin).max(work.left),
+                work.top + (work.bottom - work.top - height) / 2,
+            ],
+        }
+    }
     pub fn ungroup(&mut self, id: &str) {
         if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
             item.group = None;
@@ -257,7 +350,7 @@ impl Dock {
         dock.tint = dock.tint.clamp(0.0, 100.0);
         dock.frost_strength = dock.frost_strength.clamp(0.0, 100.0);
         dock.opacity = dock.opacity.clamp(0.0, 100.0);
-        dock.icon_size = dock.icon_size.clamp(36, 60);
+        dock.icon_size = dock.icon_size.clamp(32, 64);
         if dock.theme == "windows-accent" {
             dock.theme = crate::accent::THEME.into();
         }
@@ -686,5 +779,95 @@ mod tests {
         assert_eq!(d.items[2].group.as_deref(), Some("h"));
         let duplicate = vec![ids[0].clone(); 4];
         assert!(!d.commit_drag(&duplicate, &ids[0], None));
+    }
+    #[test]
+    fn screen_edge_positions_and_magnification_defaults_survive_restart() {
+        let root = temp();
+        let mut dock = Dock::default();
+        assert!(dock.magnification);
+        assert_eq!(dock.magnification_scale, 1.4);
+        assert_eq!(dock.screen_edge, ScreenEdge::Bottom);
+        assert!(!dock.auto_hide);
+        assert!(!dock.intelli_hide);
+
+        let work = windows_sys::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let bottom_pos = dock.edge_position(work, 600, 80);
+        assert_eq!(bottom_pos[0], (1920 - 600) / 2);
+        assert_eq!(bottom_pos[1], 1040 - 80 - 10);
+
+        dock.screen_edge = ScreenEdge::Top;
+        let top_pos = dock.edge_position(work, 600, 80);
+        assert_eq!(top_pos[0], (1920 - 600) / 2);
+        assert_eq!(top_pos[1], 10);
+
+        dock.screen_edge = ScreenEdge::Left;
+        let left_pos = dock.edge_position(work, 100, 500);
+        assert_eq!(left_pos[0], 10);
+        assert_eq!(left_pos[1], (1040 - 500) / 2);
+
+        dock.screen_edge = ScreenEdge::Right;
+        let right_pos = dock.edge_position(work, 100, 500);
+        assert_eq!(right_pos[0], 1920 - 100 - 10);
+        assert_eq!(right_pos[1], (1040 - 500) / 2);
+
+        dock.auto_hide = true;
+        dock.intelli_hide = true;
+        dock.magnification_scale = 1.5;
+        dock.magnification_profile = MagnificationProfile::Gaussian;
+        dock.save(&root).unwrap();
+
+        let restored = Dock::load(&root).unwrap();
+        assert!(restored.magnification);
+        assert_eq!(restored.magnification_scale, 1.5);
+        assert_eq!(restored.magnification_profile, MagnificationProfile::Gaussian);
+        assert_eq!(restored.screen_edge, ScreenEdge::Right);
+        assert!(restored.auto_hide);
+        assert!(restored.intelli_hide);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn edge_position_bounds_and_auto_hide_slide_distance() {
+        let mut dock = Dock::default();
+        let work = windows_sys::Win32::Foundation::RECT {
+            left: 100,
+            top: 50,
+            right: 2020,
+            bottom: 1130,
+        };
+        let (w, h) = (700, 84);
+        let edge_peek = 4;
+        let margin = 10;
+
+        // Bottom edge slide leaves exactly edge_peek visible at work.bottom
+        dock.screen_edge = ScreenEdge::Bottom;
+        let pos = dock.edge_position(work, w, h);
+        let revealed_top = pos[1];
+        let total_slide = h + margin - edge_peek;
+        let hidden_top = revealed_top + total_slide;
+        assert_eq!(hidden_top, work.bottom - edge_peek);
+
+        // Top edge slide leaves exactly edge_peek visible at work.top
+        dock.screen_edge = ScreenEdge::Top;
+        let pos_top = dock.edge_position(work, w, h);
+        let hidden_top_top = pos_top[1] - total_slide;
+        assert_eq!(hidden_top_top + h, work.top + edge_peek);
+
+        // Left edge slide leaves exactly edge_peek visible at work.left
+        dock.screen_edge = ScreenEdge::Left;
+        let pos_left = dock.edge_position(work, w, h);
+        let total_slide_x = w + margin - edge_peek;
+        let hidden_left = pos_left[0] - total_slide_x;
+        assert_eq!(hidden_left + w, work.left + edge_peek);
+
+        // Right edge slide leaves exactly edge_peek visible at work.right
+        dock.screen_edge = ScreenEdge::Right;
+        let pos_right = dock.edge_position(work, w, h);
+        let hidden_right_x = pos_right[0] + total_slide_x;
+        assert_eq!(hidden_right_x, work.right - edge_peek);
     }
 }

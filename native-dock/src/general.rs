@@ -163,9 +163,20 @@ impl Host {
     fn rows(&self) -> Vec<Row> {
         let mut rows = vec![Row::section("Widgets")];
         for (i, widget) in self.packages.iter().enumerate() {
+            let is_pro_widget = !crate::license::is_widget_allowed(&widget.id);
+            let label = if is_pro_widget {
+                format!("{} ★ Pro", widget.name)
+            } else {
+                widget.name.clone()
+            };
+            let hint = if is_pro_widget {
+                format!("{} (Requires Lumina Pro · $4.99)", widget.description)
+            } else {
+                widget.description.clone()
+            };
             rows.push(Row::Widget {
                 id: 1000 + i as u32 * 3,
-                settings_id: if widget.has_settings {
+                settings_id: if widget.has_settings && !is_pro_widget {
                     1001 + i as u32 * 3
                 } else {
                     0
@@ -175,8 +186,8 @@ impl Host {
                 } else {
                     1002 + i as u32 * 3
                 },
-                label: widget.name.clone(),
-                hint: widget.description.clone(),
+                label,
+                hint,
                 value: self
                     .visibility
                     .iter()
@@ -224,6 +235,23 @@ impl Host {
             ),
             Row::slider(17, "Blur size", self.config.blur, 0., 80., "px"),
         ]);
+        rows.push(Row::section("Lumina Pro"));
+        if crate::license::is_pro() {
+            rows.push(Row::highlight_note(
+                "★ Lumina Pro Active — All widgets and glass features unlocked",
+                0x22c55e,
+            ));
+        } else {
+            rows.push(Row::highlight_note(
+                "Lumina Free Edition — Upgrade to Pro ($4.99) for Music Coverflow, Sticky Notes, Control Center, Magnification & Auto-Hide",
+                0xe5881e,
+            ));
+            rows.push(Row::accent_button(
+                999,
+                "Upgrade to Lumina Pro ($4.99)",
+                0x7c9cff,
+            ));
+        }
         const UPDATE_ACCENT: u32 = 0xe5881e;
         rows.push(Row::section("Updates"));
         if self.update_rx.is_none() {
@@ -423,6 +451,9 @@ impl Host {
                     crate::glass::set_global_blur(self.config.blur);
                     actions.push(Action::RefreshGlass);
                     dirty = true;
+                }
+                (999, Value::Action) => {
+                    crate::license::open_store_purchase();
                 }
                 (7, Value::Action) => self.start_update_check(),
                 (8, Value::Action) => actions.extend(self.trigger_update_now()),

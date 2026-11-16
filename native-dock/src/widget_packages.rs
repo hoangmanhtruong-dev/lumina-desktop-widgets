@@ -161,6 +161,7 @@ impl Registry {
             .iter()
             .filter(|m| {
                 m.id != "launcher"
+                    && crate::license::is_widget_allowed(&m.id)
                     && self.enabled.get(&m.id).copied().unwrap_or_else(|| {
                         self.definitions
                             .get(m.id.as_str())

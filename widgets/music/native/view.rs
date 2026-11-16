@@ -14,6 +14,7 @@ pub enum Action {
     Next,
     Seek,
     Track(String),
+    ToggleSource,
 }
 pub struct Button {
     pub rect: [f32; 4],
@@ -299,8 +300,11 @@ impl State {
     }
     unsafe fn draw_header(&mut self, dc: HDC, w: f32) {
         use crate::settings_ui::{widget_header_hits, HeaderAction};
-        if !self.playback.signed_in {
-            let r = [18., 14., 80., 40.];
+        let smtc_mode = self.use_smtc();
+        let show_signin = !self.playback.signed_in && !smtc_mode;
+        let mut left_cursor = 18.0f32;
+        if show_signin {
+            let r = [left_cursor, 14., left_cursor + 62., 38.];
             let c = Canvas::new(dc, self.dpi);
             let color = if self.pressed == Some(Action::SignIn) {
                 0x0000cc
@@ -309,13 +313,47 @@ impl State {
             } else {
                 0x0000ff
             };
-            c.round(r, 13., color, 255, false, false);
+            c.round(r, 12., color, 255, false, false);
             c.text("Sign in", r, 11., true, 0xffffff, 1);
             self.buttons.push(Button {
                 rect: r,
                 action: Action::SignIn,
             });
+            left_cursor += 68.;
         }
+
+        let max_right = w - 74.;
+        if left_cursor + 48. <= max_right {
+            let label = if smtc_mode {
+                if !self.playback.source.is_empty() {
+                    format!("♫ {}", self.playback.source)
+                } else {
+                    "♫ Media".to_string()
+                }
+            } else if self.config.source == "auto" {
+                "♫ Auto".to_string()
+            } else {
+                "▶ YT Music".to_string()
+            };
+            let text = format!("{label} ▾");
+            let text_len = text.len() as f32;
+            let pill_w = (text_len * 6.5 + 18.).clamp(54., 116.).min(max_right - left_cursor);
+            if pill_w >= 48. {
+                let r = [left_cursor, 14., left_cursor + pill_w, 38.];
+                let c = Canvas::new(dc, self.dpi);
+                let hover = self.hover == Some(Action::ToggleSource);
+                let down = self.pressed == Some(Action::ToggleSource);
+                let alpha = if down { 220 } else if hover { 160 } else { 100 };
+                c.round(r, 12., self.surface_color(), alpha, false, false);
+                c.coating(r, 12.);
+                c.text(&text, r, 9.5, true, self.ink, 1);
+                self.buttons.push(Button {
+                    rect: r,
+                    action: Action::ToggleSource,
+                });
+            }
+        }
+
         // Match the visual stacking order: chrome is drawn and hit-tested last,
         // so compact Coverflow cards never intercept Settings/Hide.
         for (action, rect) in widget_header_hits(w) {
@@ -479,6 +517,16 @@ impl State {
                 false,
                 false,
             );
+            if !times {
+                c.text(
+                    &model::time(self.position()),
+                    [hx - 24., (y - 16.).max(2.), hx + 24., (y - 3.).max(10.)],
+                    8.5,
+                    true,
+                    self.ink,
+                    1,
+                );
+            }
         }
         if self.playback.can_seek {
             self.seek_track = Some(r);

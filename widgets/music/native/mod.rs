@@ -43,6 +43,7 @@ struct State {
     glass: Rc<RefCell<Glass>>,
     backend: Option<backend::Backend>,
     backend_live: bool,
+    latest_backend: Option<Playback>,
     smtc: Option<smtc::SmtcClient>,
     latest_smtc: Option<smtc::SmtcState>,
     smtc_active: bool,
@@ -129,11 +130,71 @@ impl State {
         }
     }
     fn use_smtc(&self) -> bool {
-        !self.backend_live
-            && self
-                .latest_smtc
-                .as_ref()
-                .is_some_and(|s| s.has_session && s.available)
+        match self.config.source.as_str() {
+            "smtc" => true,
+            "ytmusic" => false,
+            _ => {
+                if self.latest_smtc.as_ref().is_some_and(|s| s.playing) {
+                    true
+                } else if self.backend_live && self.playback.playing {
+                    false
+                } else if self.latest_smtc.as_ref().is_some_and(|s| s.has_session && s.available) {
+                    !self.backend_live || self.smtc_active
+                } else {
+                    false
+                }
+            }
+        }
+    }
+    fn toggle_source(&mut self) {
+        self.config.source = match self.config.source.as_str() {
+            "auto" => "smtc".into(),
+            "smtc" => "ytmusic".into(),
+            _ => "auto".into(),
+        };
+        self.save();
+        self.sync_settings();
+        self.apply_source_switch();
+        unsafe {
+            InvalidateRect(self.hwnd, null(), 0);
+        }
+    }
+    fn apply_source_switch(&mut self) {
+        let use_smtc = self.use_smtc();
+        if use_smtc {
+            if let Some(smtc) = self.latest_smtc.clone().filter(|s| s.has_session && s.available) {
+                self.accept_smtc(&smtc);
+            } else {
+                self.playback.available = false;
+                self.playback.playing = false;
+                self.playback.title.clear();
+                self.playback.artist.clear();
+                self.playback.album.clear();
+                self.playback.art = None;
+                self.playback.position = 0.0;
+                self.playback.duration = 0.0;
+                self.playback.queue.clear();
+                self.playback.source = "Spotify / Media".into();
+                self.last_cover = None;
+            }
+        } else if self.backend_live {
+            self.smtc_active = false;
+            if let Some(backend_state) = self.latest_backend.clone() {
+                self.accept_playback(backend_state);
+            }
+        } else {
+            self.playback.available = false;
+            self.playback.playing = false;
+            self.playback.title.clear();
+            self.playback.artist.clear();
+            self.playback.album.clear();
+            self.playback.art = None;
+            self.playback.position = 0.0;
+            self.playback.duration = 0.0;
+            self.playback.queue.clear();
+            self.playback.source = "YouTube Music".into();
+            self.last_cover = None;
+        }
     }
     fn accept_smtc(&mut self, smtc: &smtc::SmtcState) {
         if let (Some(url), Some(file)) = (&smtc.art_url, &smtc.art_file) {
@@ -153,6 +214,41 @@ impl State {
         } else {
             String::new()
         };
+        let mut queue = self.playback.queue.clone();
+        if !synthetic_id.is_empty() {
+            let thumb = smtc.art_url.clone().unwrap_or_default();
+            for t in &mut queue {
+                t.selected = false;
+            }
+            if let Some(existing) = queue.iter_mut().find(|t| t.video_id == synthetic_id) {
+                existing.title = smtc.title.clone();
+                existing.artist = smtc.artist.clone();
+                if !thumb.is_empty() {
+                    existing.thumb = thumb;
+                }
+                existing.selected = true;
+            } else {
+                queue.push(model::Track {
+                    video_id: synthetic_id.clone(),
+                    title: smtc.title.clone(),
+                    artist: smtc.artist.clone(),
+                    thumb,
+                    selected: true,
+                });
+                if queue.len() > 10 {
+                    queue.remove(0);
+                }
+            }
+        }
+        let seeking = self.pressed == Some(Action::Seek)
+            || self
+                .last_seek
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500));
+        let position = if seeking && (smtc.position - self.playback.position).abs() > 3.0 {
+            self.playback.position
+        } else {
+            smtc.position
+        };
         let next = Playback {
             signed_in: self.playback.signed_in,
             auth_known: false,
@@ -163,13 +259,14 @@ impl State {
             title: smtc.title.clone(),
             artist: smtc.artist.clone(),
             art: smtc.art_url.clone(),
-            position: smtc.position,
+            position,
             duration: smtc.duration,
             can_next: smtc.can_next,
             can_previous: smtc.can_previous,
             can_seek: smtc.can_seek,
-            queue: Vec::new(),
+            queue,
             error: None,
+            source: smtc.source_app.clone(),
         };
         self.error.clear();
         self.accept_playback(next);
@@ -248,9 +345,42 @@ impl State {
                 self.save();
                 self.sync_settings();
             }
-            Action::Browse => self.send(serde_json::json!({"action":"browse"})),
+            Action::Browse => {
+                if self.use_smtc() {
+                    let is_spotify = self.playback.source.to_ascii_lowercase().contains("spotify");
+                    let uri = if is_spotify {
+                        "spotify:".to_string()
+                    } else if self.playback.source.to_ascii_lowercase().contains("media") {
+                        "ms-media-player:".to_string()
+                    } else if let Some(smtc) = &self.latest_smtc {
+                        let lower_raw = smtc.source_title.to_ascii_lowercase();
+                        if lower_raw.contains("vlc") {
+                            "vlc:".to_string()
+                        } else if smtc.source_title.ends_with(".exe") {
+                            smtc.source_title.clone()
+                        } else {
+                            "ms-media-player:".to_string()
+                        }
+                    } else {
+                        "ms-media-player:".to_string()
+                    };
+                    unsafe {
+                        windows_sys::Win32::UI::Shell::ShellExecuteW(
+                            null_mut(),
+                            wide("open").as_ptr(),
+                            wide(&uri).as_ptr(),
+                            null(),
+                            null(),
+                            windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+                        );
+                    }
+                } else {
+                    self.send(serde_json::json!({"action":"browse"}));
+                }
+            }
             Action::SignIn => self.send(serde_json::json!({"action":"signin"})),
             Action::Library => self.send(serde_json::json!({"action":"library"})),
+            Action::ToggleSource => self.toggle_source(),
             Action::Previous => {
                 if self.use_smtc() {
                     if let Some(smtc) = &self.smtc {
@@ -258,6 +388,20 @@ impl State {
                     }
                 } else {
                     self.send(serde_json::json!({"action":"previous"}));
+                }
+                if self.config.design == "coverflow" {
+                    let current_shift = self
+                        .coverflow_anim
+                        .filter(|a| !a.finished())
+                        .map_or(0., |a| a.remaining());
+                    self.coverflow_anim = Some(coverflow::Transition {
+                        offset: (current_shift - 1.0).clamp(-3., 3.),
+                        started: Instant::now(),
+                    });
+                    if self.anim_clock.is_none() {
+                        self.anim_clock = Some(crate::motion::FrameClock::start());
+                    }
+                    SetTimer(self.hwnd, 94, crate::motion::frame_interval_ms(), None);
                 }
                 if IsWindowVisible(self.hwnd) != 0 {
                     SetTimer(self.hwnd, 91, 16, None);
@@ -271,6 +415,20 @@ impl State {
                 } else {
                     self.send(serde_json::json!({"action":"next"}));
                 }
+                if self.config.design == "coverflow" {
+                    let current_shift = self
+                        .coverflow_anim
+                        .filter(|a| !a.finished())
+                        .map_or(0., |a| a.remaining());
+                    self.coverflow_anim = Some(coverflow::Transition {
+                        offset: (current_shift + 1.0).clamp(-3., 3.),
+                        started: Instant::now(),
+                    });
+                    if self.anim_clock.is_none() {
+                        self.anim_clock = Some(crate::motion::FrameClock::start());
+                    }
+                    SetTimer(self.hwnd, 94, crate::motion::frame_interval_ms(), None);
+                }
                 if IsWindowVisible(self.hwnd) != 0 {
                     SetTimer(self.hwnd, 91, 16, None);
                 }
@@ -280,8 +438,15 @@ impl State {
                     if let Some(smtc) = &self.smtc {
                         smtc.send(smtc::SmtcCommand::Toggle);
                     }
-                    if IsWindowVisible(self.hwnd) != 0 {
-                        SetTimer(self.hwnd, 91, 80, None);
+                    if self.playback.available {
+                        self.playback.playing = !self.playback.playing;
+                        self.received = Instant::now();
+                        self.sync_spin_timer();
+                        if IsWindowVisible(self.hwnd) != 0 {
+                            SetTimer(self.hwnd, 91, 80, None);
+                        }
+                    } else if self.playback.title.is_empty() {
+                        self.activate(Action::Browse, x);
                     }
                 } else if !self.playback.available && self.playback.title.is_empty() {
                     self.send(serde_json::json!({"action":"browse"}));
@@ -317,6 +482,7 @@ impl State {
             match event["type"].as_str().unwrap_or("") {
                 "state" => {
                     if let Ok(state) = serde_json::from_value::<Playback>(event["state"].clone()) {
+                        self.latest_backend = Some(state.clone());
                         let has_backend_session =
                             state.available || !state.title.is_empty() || !state.queue.is_empty();
                         let seeking = self.pressed == Some(Action::Seek)
@@ -324,22 +490,22 @@ impl State {
                                 .last_seek
                                 .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(2500));
                         self.backend_live = has_backend_session || (self.backend_live && seeking);
-                        if self.backend_live {
+                        if !self.use_smtc() {
                             self.smtc_active = false;
-                        }
-                        self.error = state.error.clone().unwrap_or_default();
-                        self.accept_playback(state);
-                        if IsWindowVisible(self.hwnd) != 0 {
-                            SetTimer(self.hwnd, 91, 250, None);
-                        }
-                        if self.coverflow_anim.is_some()
-                            && self.config.design == "coverflow"
-                            && IsWindowVisible(self.hwnd) != 0
-                        {
-                            if self.anim_clock.is_none() {
-                                self.anim_clock = Some(crate::motion::FrameClock::start());
+                            self.error = state.error.clone().unwrap_or_default();
+                            self.accept_playback(state);
+                            if IsWindowVisible(self.hwnd) != 0 {
+                                SetTimer(self.hwnd, 91, 250, None);
                             }
-                            SetTimer(self.hwnd, 94, crate::motion::frame_interval_ms(), None);
+                            if self.coverflow_anim.is_some()
+                                && self.config.design == "coverflow"
+                                && IsWindowVisible(self.hwnd) != 0
+                            {
+                                if self.anim_clock.is_none() {
+                                    self.anim_clock = Some(crate::motion::FrameClock::start());
+                                }
+                                SetTimer(self.hwnd, 94, crate::motion::frame_interval_ms(), None);
+                            }
                         }
                     }
                     if let Some(error) = event["error"].as_str() {
@@ -393,24 +559,31 @@ impl State {
         if let Some(latest) = smtc_updates.into_iter().last() {
             self.latest_smtc = Some(latest);
         }
-        if !self.backend_live && (smtc_changed || !self.smtc_active) {
+        let smtc_mode = self.use_smtc();
+        if smtc_mode && (smtc_changed || !self.smtc_active) {
             if let Some(smtc_state) = self.latest_smtc.clone().filter(|s| s.has_session && s.available)
             {
                 if !self.smtc_active {
                     crate::logger::info(
                         "music",
-                        format!("SMTC fallback active: {} - {}", smtc_state.title, smtc_state.artist),
+                        format!("SMTC media active: {} - {} ({})", smtc_state.title, smtc_state.artist, smtc_state.source_app),
                     );
                 }
                 self.accept_smtc(&smtc_state);
-                if self.use_smtc() && unsafe { IsWindowVisible(self.hwnd) != 0 } {
+                if unsafe { IsWindowVisible(self.hwnd) != 0 } {
                     unsafe {
                         SetTimer(self.hwnd, 91, 250, None);
+                        if self.coverflow_anim.is_some() && self.config.design == "coverflow" {
+                            if self.anim_clock.is_none() {
+                                self.anim_clock = Some(crate::motion::FrameClock::start());
+                            }
+                            SetTimer(self.hwnd, 94, crate::motion::frame_interval_ms(), None);
+                        }
                     }
                 }
                 dirty = true;
             } else if self.smtc_active {
-                crate::logger::info("music", "SMTC fallback session ended");
+                crate::logger::info("music", "SMTC media session ended");
                 self.smtc_active = false;
                 self.playback.available = false;
                 self.playback.playing = false;
@@ -688,6 +861,7 @@ impl Host {
             glass,
             backend: None,
             backend_live: false,
+            latest_backend: None,
             smtc: if smoke {
                 None
             } else {
@@ -1949,6 +2123,7 @@ mod tests {
                             glass: Rc::new(RefCell::new(Glass::new(13., 1.))),
                             backend: None,
                             backend_live: false,
+                            latest_backend: None,
                             smtc: None,
                             latest_smtc: None,
                             smtc_active: false,
@@ -2135,6 +2310,7 @@ mod tests {
                                         | Action::Settings
                                         | Action::Close
                                         | Action::SignIn
+                                        | Action::ToggleSource
                                 )),
                                 "small layouts retain media controls but never playlist actions"
                             );
@@ -2302,6 +2478,118 @@ mod tests {
             DestroyWindow(neighbor);
             drop(host);
             crate::fusion::shutdown();
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn source_toggle_switches_between_auto_smtc_and_ytmusic() {
+        let _ui = crate::native_ui_test_lock();
+        unsafe {
+            let _runtime = render::Runtime::start().unwrap();
+            let root = test_root("music-source-toggle");
+            std::fs::create_dir_all(&root).unwrap();
+            let host = Host::create(
+                &root,
+                Rc::new(RefCell::new(Glass::new(13., 1.))),
+                true,
+                false,
+            )
+            .unwrap();
+            {
+                let mut s = host.state.borrow_mut();
+                assert_eq!(s.config.source, "auto");
+
+                // 1. Initial auto mode without playback
+                assert!(!s.use_smtc());
+
+                // 2. Toggle to SMTC
+                s.activate(Action::ToggleSource, 0.);
+                assert_eq!(s.config.source, "smtc");
+                assert!(s.use_smtc());
+
+                // 3. Receive SMTC playback from Spotify
+                let smtc = smtc::SmtcState {
+                    has_session: true,
+                    available: true,
+                    playing: true,
+                    title: "Starboy".into(),
+                    artist: "The Weeknd".into(),
+                    album: "Starboy".into(),
+                    source_app: "Spotify".into(),
+                    source_title: "Spotify.exe".into(),
+                    position: 12.0,
+                    duration: 230.0,
+                    can_next: true,
+                    can_previous: true,
+                    can_seek: true,
+                    art_url: Some("smtc:fake123".into()),
+                    art_file: Some(format!("{}.img", "a".repeat(64))),
+                };
+                s.accept_smtc(&smtc);
+                assert!(s.playback.available);
+                assert!(s.playback.playing);
+                assert_eq!(s.playback.title, "Starboy");
+                assert_eq!(s.playback.artist, "The Weeknd");
+                assert_eq!(s.playback.source, "Spotify");
+                assert_eq!(s.playback.queue.len(), 1);
+                assert_eq!(s.playback.queue[0].title, "Starboy");
+
+                // Receive a second track to verify queue history for Coverflow
+                let smtc2 = smtc::SmtcState {
+                    has_session: true,
+                    available: true,
+                    playing: true,
+                    title: "Blinding Lights".into(),
+                    artist: "The Weeknd".into(),
+                    album: "After Hours".into(),
+                    source_app: "Spotify".into(),
+                    source_title: "Spotify.exe".into(),
+                    position: 5.0,
+                    duration: 200.0,
+                    can_next: true,
+                    can_previous: true,
+                    can_seek: true,
+                    art_url: Some("smtc:fake456".into()),
+                    art_file: Some(format!("{}.img", "b".repeat(64))),
+                };
+                s.accept_smtc(&smtc2);
+                assert_eq!(s.playback.title, "Blinding Lights");
+                assert_eq!(s.playback.queue.len(), 2);
+                let selected = coverflow::selected_index(&s.playback);
+                assert_eq!(selected, Some(1));
+                let prev_neighbor = coverflow::neighbor_index(selected, s.playback.queue.len(), -1);
+                assert_eq!(prev_neighbor, Some(0));
+                assert_eq!(s.playback.queue[prev_neighbor.unwrap()].title, "Starboy");
+                // Verify coverflow transition was armed on track advancement
+                assert!(s.coverflow_anim.is_some());
+                assert_eq!(s.playback.queue.iter().filter(|t| t.selected).count(), 1);
+
+                // Test seek protection: user scrubs to 150s, incoming delayed smtc report at 5s should not snap back
+                s.playback.duration = 200.0;
+                s.seek_track = Some([0., 0., 100., 10.]);
+                s.scrub_to(75.0); // 75% of 200s = 150s
+                assert!((s.playback.position - 150.0).abs() < 0.1);
+                s.accept_smtc(&smtc2); // smtc2 has position 5.0
+                assert!((s.playback.position - 150.0).abs() < 0.1, "Seeking must debounce stale incoming SMTC position reports");
+
+                // 4. Toggle to YouTube Music (clean idle state without stale track info)
+                s.activate(Action::ToggleSource, 0.);
+                assert_eq!(s.config.source, "ytmusic");
+                assert!(!s.use_smtc());
+                assert_eq!(s.playback.title, "");
+                assert_eq!(s.playback.artist, "");
+                assert_eq!(s.playback.source, "YouTube Music");
+
+                // 5. Toggle back to Auto
+                s.activate(Action::ToggleSource, 0.);
+                assert_eq!(s.config.source, "auto");
+
+                // In auto mode, if SMTC is playing, use_smtc should be true
+                s.latest_smtc = Some(smtc2.clone());
+                assert!(s.use_smtc());
+            }
+            drop(host);
             std::fs::remove_dir_all(root).unwrap();
         }
     }

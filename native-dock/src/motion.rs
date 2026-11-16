@@ -127,10 +127,10 @@ pub fn bezier(t: f32, curve: [f32; 4]) -> f32 {
         component((low + high) * 0.5, y1, y2)
     }
 }
-const EASE: [f32; 4] = [0.25, 0.1, 0.25, 1.];
-const HOVER_FADE: [f32; 4] = [0.37, 0., 0.63, 1.];
-const LIFT: [f32; 4] = [0.2, 0.9, 0.2, 1.];
-const MOVE: [f32; 4] = [0.22, 0.9, 0.24, 1.];
+pub const EASE: [f32; 4] = [0.25, 0.1, 0.25, 1.];
+pub const HOVER_FADE: [f32; 4] = [0.37, 0., 0.63, 1.];
+pub const LIFT: [f32; 4] = [0.2, 0.9, 0.2, 1.];
+pub const MOVE: [f32; 4] = [0.22, 0.9, 0.24, 1.];
 #[derive(Clone, Copy)]
 pub struct Tween {
     from: f32,
@@ -153,6 +153,12 @@ impl Tween {
             ms: 0.,
             curve: EASE,
         }
+    }
+    pub fn target_value(&self) -> f32 {
+        self.to
+    }
+    pub fn snap(&mut self, value: f32) {
+        *self = Self::fixed(value);
     }
     pub fn sample(&self, now: f64) -> f32 {
         if self.ms == 0. {
@@ -298,7 +304,6 @@ impl Landing {
         ]
     }
 }
-#[derive(Default)]
 pub struct Motion {
     pub nodes: HashMap<String, Node>,
     pub hovered: Option<String>,
@@ -315,6 +320,87 @@ pub struct Motion {
     pub search_clear: Tween,
     pub status_alpha: Tween,
     pub scrollbar: Tween,
+    pub magnification: bool,
+    pub magnification_scale: f32,
+    pub magnification_radius: f32,
+    pub magnification_profile: crate::model::MagnificationProfile,
+    pub magnification_cursor: Option<Point>,
+    pub hide_offset: Tween,
+}
+impl Default for Motion {
+    fn default() -> Self {
+        Self {
+            nodes: HashMap::new(),
+            hovered: None,
+            pressed: None,
+            landing: None,
+            launching: None,
+            group: HashMap::new(),
+            timer_running: false,
+            clock: None,
+            toolbar: HashMap::new(),
+            toolbar_rotation: HashMap::new(),
+            toolbar_press: HashMap::new(),
+            search_focus: Tween::fixed(0.),
+            search_clear: Tween::fixed(0.),
+            status_alpha: Tween::fixed(0.),
+            scrollbar: Tween::fixed(0.),
+            magnification: false,
+            magnification_scale: 1.4,
+            magnification_radius: 140.,
+            magnification_profile: crate::model::MagnificationProfile::Parabolic,
+            magnification_cursor: None,
+            hide_offset: Tween::fixed(0.),
+        }
+    }
+}
+pub fn calculate_magnification_axis(
+    cursor: Point,
+    item_center: Point,
+    cell_size: f32,
+    max_scale: f32,
+    radius: f32,
+    gaussian: bool,
+    vertical_dock: bool,
+) -> (f32, f32, f32) {
+    let (along, across) = if vertical_dock {
+        (item_center[1] - cursor[1], item_center[0] - cursor[0])
+    } else {
+        (item_center[0] - cursor[0], item_center[1] - cursor[1])
+    };
+    let dist_along = along.abs();
+    let max_across = cell_size * 1.6;
+    let across_factor = if across.abs() < max_across {
+        let v = across.abs() / max_across;
+        (1.0 - v * v).powi(2)
+    } else {
+        0.0
+    };
+
+    if dist_along >= radius || across_factor <= 0.0001 {
+        return (1.0, 0.0, 0.0);
+    }
+
+    let u = dist_along / radius;
+    let factor = if gaussian {
+        let s2 = 2.0 * 0.4 * 0.4;
+        let g = (-u * u / s2).exp();
+        let g_cut = (-1.0 / s2).exp();
+        ((g - g_cut) / (1.0 - g_cut)).max(0.0)
+    } else {
+        (1.0 - u * u).powi(2)
+    } * across_factor;
+
+    let scale = 1.0 + (max_scale - 1.0) * factor;
+    let lift = -(scale - 1.0) * (cell_size * 0.40);
+    // Smooth C1 neighbor push peaking at u = 1/3 (the immediate neighbor) with zero derivative at boundary
+    let push = if dist_along > 0.5 {
+        along.signum() * (max_scale - 1.0) * cell_size * 2.8 * u * (1.0 - u).powi(2) * across_factor
+    } else {
+        0.0
+    };
+
+    (scale, lift, push)
 }
 impl Motion {
     pub fn search_clear_hover(&mut self, hovered: bool, now: f64) {
@@ -382,7 +468,7 @@ impl Motion {
             }
         }
     }
-    fn retarget(&mut self, now: f64) {
+    pub fn retarget(&mut self, now: f64) {
         for (id, node) in &mut self.nodes {
             let hovered = self.hovered.as_deref() == Some(id);
             let pressed = self.pressed.as_deref() == Some(id);
@@ -424,6 +510,74 @@ impl Motion {
             node.pointer = pointer;
         }
         self.retarget(now);
+    }
+    pub fn hover_magnified(
+        &mut self,
+        pointer: Option<Point>,
+        layout: &[(String, Point)],
+        cell_size: f32,
+        now: f64,
+        edge: crate::model::ScreenEdge,
+    ) {
+        self.magnification_cursor = pointer;
+        let is_gaussian = self.magnification_profile == crate::model::MagnificationProfile::Gaussian;
+        let max_scale = self.magnification_scale;
+        let radius = self.magnification_radius.max(cell_size * 2.4);
+        let vertical_dock = matches!(
+            edge,
+            crate::model::ScreenEdge::Left | crate::model::ScreenEdge::Right
+        );
+
+        for (id, base_pt) in layout {
+            let Some(node) = self.nodes.get_mut(id) else {
+                continue;
+            };
+            let pressed = self.pressed.as_deref() == Some(id.as_str());
+
+            if let Some(cursor) = pointer {
+                let item_center = [base_pt[0] + cell_size * 0.5, base_pt[1] + cell_size * 0.5];
+                let (scale, lift, push) = calculate_magnification_axis(
+                    cursor,
+                    item_center,
+                    cell_size,
+                    max_scale,
+                    radius,
+                    is_gaussian,
+                    vertical_dock,
+                );
+                let final_scale = if pressed { scale * 0.96 } else { scale };
+                let is_hovered = (scale - 1.0) > 0.01;
+                let final_lift = match edge {
+                    crate::model::ScreenEdge::Bottom => lift,
+                    crate::model::ScreenEdge::Top => -lift,
+                    crate::model::ScreenEdge::Left => -lift,
+                    crate::model::ScreenEdge::Right => lift,
+                };
+
+                node.scale.target(final_scale, now, 120., LIFT);
+                node.lift.target(final_lift, now, 120., LIFT);
+                if vertical_dock {
+                    node.y.target(base_pt[1] + push, now, 120., MOVE);
+                    node.x.target(base_pt[0], now, 120., MOVE);
+                } else {
+                    node.x.target(base_pt[0] + push, now, 120., MOVE);
+                    node.y.target(base_pt[1], now, 120., MOVE);
+                }
+                node.hover.target(
+                    if is_hovered { 1. } else { 0. },
+                    now,
+                    if is_hovered { 90. } else { 180. },
+                    if is_hovered { LIFT } else { HOVER_FADE },
+                );
+                node.pointer = cursor;
+            } else {
+                node.scale.target(if pressed { 0.97 } else { 1. }, now, 180., LIFT);
+                node.lift.target(0., now, 180., LIFT);
+                node.x.target(base_pt[0], now, 180., MOVE);
+                node.y.target(base_pt[1], now, 180., MOVE);
+                node.hover.target(0., now, 180., HOVER_FADE);
+            }
+        }
     }
     pub fn press(&mut self, id: Option<String>, now: f64) {
         self.pressed = id;
@@ -515,6 +669,7 @@ impl Motion {
             || self.search_clear.moving(now)
             || self.status_alpha.moving(now)
             || self.scrollbar.moving(now)
+            || self.hide_offset.moving(now)
     }
 }
 pub struct Drag {
@@ -689,5 +844,101 @@ mod tests {
         assert!(frame_interval_ms() <= 16);
         set_low_power(false);
         assert_eq!(frame_interval_ms(), 10);
+    }
+    #[test]
+    fn parabolic_and_gaussian_magnification_wave_and_settle() {
+        let center = [100., 50.];
+        // 1. Direct hit on item center: scale must reach max_scale, push is 0, lift is negative
+        let (scale, lift, push) = calculate_magnification_axis([100., 50.], center, 64., 1.4, 150., false, false);
+        assert!((scale - 1.4).abs() < 0.001);
+        assert!(lift < -5.0);
+        assert_eq!(push, 0.0);
+
+        // 2. Neighbor 40px away: smooth scale decay, push away from cursor
+        let (n_scale, n_lift, n_push) = calculate_magnification_axis([100., 50.], [140., 50.], 64., 1.4, 150., false, false);
+        assert!(n_scale > 1.0 && n_scale < 1.4);
+        assert!(n_lift < 0.0);
+        assert!(n_push > 0.0); // right neighbor pushed right
+
+        // 3. Left neighbor pushed left
+        let (_, _, left_push) = calculate_magnification_axis([100., 50.], [60., 50.], 64., 1.4, 150., false, false);
+        assert!(left_push < 0.0);
+
+        // 4. Outside influence radius: completely unmagnified (scale 1.0, lift 0.0, push 0.0)
+        let (out_scale, out_lift, out_push) = calculate_magnification_axis([100., 50.], [300., 50.], 64., 1.4, 150., false, false);
+        assert_eq!(out_scale, 1.0);
+        assert_eq!(out_lift, 0.0);
+        assert_eq!(out_push, 0.0);
+
+        // 5. Gaussian curve behaves smoothly
+        let (g_scale, g_lift, _) = calculate_magnification_axis([100., 50.], center, 64., 1.4, 150., true, false);
+        assert!((g_scale - 1.4).abs() < 0.001);
+        assert!(g_lift < -5.0);
+
+        // 6. hover_magnified animates and returns to rest across screen edges
+        let mut m = Motion::default();
+        let layout = vec![("a".into(), [16., 80.]), ("b".into(), [80., 80.]), ("c".into(), [144., 80.])];
+        m.sync(&layout, 0., false);
+        // Bottom edge: lift is negative (moves up)
+        m.hover_magnified(Some([48., 112.]), &layout, 64., 0., crate::model::ScreenEdge::Bottom);
+        assert!(m.tick(60.));
+        let va = m.visual("a", [0.; 2], 120.);
+        assert!(va.scale > 1.1);
+        assert!(va.lift < 0.0);
+
+        // Top edge: lift is positive (moves down into canvas)
+        m.hover_magnified(Some([48., 112.]), &layout, 64., 150., crate::model::ScreenEdge::Top);
+        let va_top = m.visual("a", [0.; 2], 250.);
+        assert!(va_top.lift > 0.0);
+
+        // Cursor leaves dock -> all return to rest
+        m.hover_magnified(None, &layout, 64., 300., crate::model::ScreenEdge::Bottom);
+        assert!(m.tick(350.));
+        let va_rest = m.visual("a", [0.; 2], 500.);
+        assert!((va_rest.scale - 1.0).abs() < 0.001);
+        assert!((va_rest.lift).abs() < 0.001);
+    }
+    #[test]
+    fn auto_hide_offset_animates_and_settles() {
+        let mut m = Motion::default();
+        assert_eq!(m.hide_offset.sample(0.), 0.);
+        m.hide_offset.target(1.0, 0., 220., MOVE);
+        assert!(m.tick(100.));
+        assert!(m.hide_offset.sample(100.) > 0.0);
+        assert_eq!(m.hide_offset.sample(300.), 1.0);
+        assert!(!m.tick(301.));
+
+        m.hide_offset.target(0.0, 400., 200., LIFT);
+        assert!(m.tick(450.));
+        assert_eq!(m.hide_offset.sample(650.), 0.0);
+        assert!(!m.tick(651.));
+    }
+    #[test]
+    fn magnification_all_four_screen_edges_lift_and_push_away_from_bezel() {
+        let mut m = Motion::default();
+        let layout = vec![
+            ("item1".into(), [20., 50.]),
+            ("item2".into(), [20., 114.]),
+            ("item3".into(), [20., 178.]),
+        ];
+        m.sync(&layout, 0., false);
+
+        // Vertical dock on Left edge: cursor over item2 (y = 146). Lift must push rightward (+X)
+        m.hover_magnified(Some([20., 146.]), &layout, 64., 0., crate::model::ScreenEdge::Left);
+        assert!(m.tick(50.));
+        let v2_left = m.visual("item2", [0.; 2], 120.);
+        assert!(v2_left.lift > 0.0, "Left dock must lift to the right (+X)");
+        assert!(v2_left.scale > 1.3);
+
+        // Vertical dock on Right edge: lift must push leftward (-X)
+        m.hover_magnified(Some([20., 146.]), &layout, 64., 150., crate::model::ScreenEdge::Right);
+        let v2_right = m.visual("item2", [0.; 2], 250.);
+        assert!(v2_right.lift < 0.0, "Right dock must lift to the left (-X)");
+
+        // Immediate neighbor clearance: push must be substantial enough to prevent icon overlap
+        // Cell size = 64, max_scale = 1.4 -> item growth = 0.4 * 64 * 0.5 = 12.8px
+        let (n_scale, _, n_push) = calculate_magnification_axis([100., 50.], [140., 50.], 64., 1.4, 150., false, false);
+        assert!(n_scale > 1.25);
+        assert!(n_push > 6.0, "Neighbor push must be > 6px to prevent 12px overlap, got {n_push}");
     }
 }

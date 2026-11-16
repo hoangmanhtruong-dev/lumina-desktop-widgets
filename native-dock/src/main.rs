@@ -13,6 +13,7 @@ mod geometry;
 mod glass;
 mod gpu;
 mod lenses;
+pub mod license;
 mod logger;
 mod model;
 mod motion;

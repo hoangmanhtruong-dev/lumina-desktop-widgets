@@ -6,10 +6,13 @@
   "scripts": {
     "start": "python run_lumen.py",
     "build": "python run_native_dock.py --build-only",
+    "test": "npm run test:safe && npm run test:msix",
     "check:safe": "node scripts/check-safe.mjs",
     "test:safe": "node --test --test-isolation=none scripts/test-check-safe.mjs",
     "test:music": "node --test --test-isolation=none scripts/test-native-music.mjs",
     "test:controls": "python -I scripts/test-system-controls.py",
+    "test:msix": "node --test --test-isolation=none scripts/test-package-msix.mjs",
+    "package:msix": "node scripts/package-msix.mjs",
     "build:music": "node scripts/build-native-music.mjs"
   },
   "dependencies": {

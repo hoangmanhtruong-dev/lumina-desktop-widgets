@@ -2,7 +2,7 @@
 use super::*;
 #[derive(Clone, Copy)]
 pub(super) enum Action {
-    Frosted,
+    UpgradePro,
     Tint,
     Strength,
     Blur,
@@ -15,6 +15,11 @@ pub(super) enum Action {
     Labels,
     Search,
     Desktop,
+    Magnification,
+    Profile(crate::model::MagnificationProfile),
+    AutoHide,
+    IntelliHide,
+    Edge(crate::model::ScreenEdge),
     Quit,
     Close,
 }
@@ -90,7 +95,7 @@ impl App {
         }
     }
     pub(super) unsafe fn open_settings(&mut self, owner: HWND) {
-        let accent = self.glass.borrow().wallpaper_accent();
+        let accent = self.effective_accent_color();
         self.set_accent(accent);
         if !self.settings.hwnd.is_null() {
             ShowWindow(self.settings.hwnd, SW_SHOW);
@@ -159,11 +164,11 @@ impl App {
     }
     fn settings_content_height(&self) -> i32 {
         let extra = if self.settings.expanded { 162 } else { 0 };
-        400 + extra + 236 + 40
+        455 + extra + 436 + 40 + 76
     }
     pub(super) unsafe fn settings_changed(&mut self, layout: bool, blur: bool) {
         if blur {
-            let b = crate::glass::global_blur();
+            let b = self.dock.blur;
             self.glass.borrow_mut().set_blur(b, self.dpi);
         }
         if layout {
@@ -181,9 +186,13 @@ impl App {
                 SW_HIDE
             },
         );
+        self.background_key.clear();
+        self.overlay = None;
         self.rebuild_style(self.hwnd);
         InvalidateRect(self.hwnd, null(), 0);
-        InvalidateRect(self.settings.hwnd, null(), 0);
+        if !self.settings.hwnd.is_null() {
+            InvalidateRect(self.settings.hwnd, null(), 0);
+        }
     }
     unsafe fn paint_settings(&mut self, hwnd: HWND) {
         let frame_started = std::time::Instant::now();
@@ -289,8 +298,28 @@ impl App {
         let content_h = self.settings_content_height();
         let content_h_px = ((content_h - 58).max(1) as f32 * scale).ceil() as i32;
         let content_key = format!(
-            "{}:{}:{}:{}:{}",
-            rect.right, scale, self.settings.expanded, self.accent_color, content_h_px
+            "{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+            rect.right,
+            scale,
+            self.settings.expanded,
+            self.accent_color,
+            content_h_px,
+            self.dock.tint,
+            self.dock.blur,
+            self.dock.frost_strength,
+            self.dock.opacity,
+            self.dock.columns,
+            self.dock.icon_size,
+            self.dock.magnification,
+            self.dock.magnification_profile as usize,
+            self.dock.auto_hide,
+            self.dock.intelli_hide,
+            self.dock.show_labels,
+            self.dock.show_search,
+            self.dock.sync_desktop,
+            self.dock.screen_edge as usize,
+            self.dock.theme,
+            crate::license::is_pro(),
         );
         if self.settings.content_cache.is_none() || self.settings.content_key != content_key {
             if let Some(cache_buf) =
@@ -372,9 +401,100 @@ impl App {
                 false,
             );
         };
+        // Lumina Pro Status / Upgrade Banner
+        let y_off = 76;
+        let is_pro = crate::license::is_pro();
+        let banner_box = [16, 60, w - 16, 126];
+        if is_pro {
+            c.round(
+                [banner_box[0] as f32, (banner_box[1] - scroll) as f32, banner_box[2] as f32, (banner_box[3] - scroll) as f32],
+                14.,
+                0xffd700,
+                24,
+                false,
+                false,
+            );
+            c.round(
+                [banner_box[0] as f32, (banner_box[1] - scroll) as f32, banner_box[2] as f32, (banner_box[3] - scroll) as f32],
+                14.,
+                0xffd700,
+                80,
+                true,
+                false,
+            );
+            tx(
+                "★ Lumina Pro · Active",
+                [28, 68, w - 28, 90],
+                12.,
+                true,
+                0xffd700,
+                0,
+            );
+            tx(
+                "All features unlocked: Magnification, Auto-Hide, Coverflow & Widgets.",
+                [28, 92, w - 28, 118],
+                9.5,
+                false,
+                dim,
+                0,
+            );
+        } else {
+            c.round(
+                [banner_box[0] as f32, (banner_box[1] - scroll) as f32, banner_box[2] as f32, (banner_box[3] - scroll) as f32],
+                14.,
+                white,
+                14,
+                false,
+                false,
+            );
+            c.round(
+                [banner_box[0] as f32, (banner_box[1] - scroll) as f32, banner_box[2] as f32, (banner_box[3] - scroll) as f32],
+                14.,
+                self.accent_color,
+                75,
+                true,
+                false,
+            );
+            tx(
+                "Lumina Free Edition",
+                [28, 68, w - 170, 88],
+                11.5,
+                true,
+                white,
+                0,
+            );
+            tx(
+                "Unlock Magnification, Auto-Hide, Music Coverflow & Widgets",
+                [28, 90, w - 170, 118],
+                9.5,
+                false,
+                dim,
+                0,
+            );
+            let btn_r = [w - 162, 74, w - 26, 114];
+            c.round(
+                [btn_r[0] as f32, (btn_r[1] - scroll) as f32, btn_r[2] as f32, (btn_r[3] - scroll) as f32],
+                10.,
+                self.accent_color,
+                220,
+                false,
+                false,
+            );
+            c.text(
+                "Upgrade · $4.99",
+                [btn_r[0] as f32, (btn_r[1] - scroll) as f32, btn_r[2] as f32, (btn_r[3] - scroll) as f32],
+                10.5,
+                true,
+                0xffffff,
+                1,
+            );
+            hit(btn_r, Action::UpgradePro);
+            hit(banner_box, Action::UpgradePro);
+        }
+
         tx(
             "Changes here apply only to App Dock.",
-            [24, 62, w - 24, 87],
+            [24, 62 + y_off, w - 24, 87 + y_off],
             11.,
             false,
             dim,
@@ -382,30 +502,31 @@ impl App {
         );
         tx(
             "B A C K G R O U N D",
-            [25, 94, w - 25, 109],
+            [25, 94 + y_off, w - 25, 109 + y_off],
             9.,
             true,
             dim,
             0,
         );
         let extra = if self.settings.expanded { 162 } else { 0 };
-        round([16, 112, w - 16, 368 + extra], 16., 10, false);
-        round([16, 112, w - 16, 368 + extra], 16., 35, true);
+        round([16, 112 + y_off, w - 16, 423 + extra + y_off], 16., 10, false);
+        round([16, 112 + y_off, w - 16, 423 + extra + y_off], 16., 35, true);
         for (label, value, max, y, action, suffix) in [
-            ("Glass tint", self.dock.tint, 100., 115, Action::Tint, "%"),
+            ("Glass tint", self.dock.tint, 100., 115 + y_off, Action::Tint, "%"),
+            ("Blur radius", self.dock.blur, 80., 170 + y_off, Action::Blur, "px"),
             (
                 "Frost strength",
                 self.dock.frost_strength,
                 100.,
-                170,
+                225 + y_off,
                 Action::Strength,
                 "%",
             ),
             (
-                "Background opacity",
+                "Dock opacity",
                 self.dock.opacity,
                 100.,
-                225,
+                280 + y_off,
                 Action::Opacity,
                 "%",
             ),
@@ -471,8 +592,8 @@ impl App {
             hit([22, y + 25, w - 60, y + 52], action);
         }
         tx(
-            "Background opacity lets desktop windows show through.",
-            [32, 288, w - 30, 305],
+            "Dock opacity lets desktop windows show through.",
+            [32, 343 + y_off, w - 30, 360 + y_off],
             9.,
             false,
             dim,
@@ -480,26 +601,26 @@ impl App {
         );
         tx(
             "Search, groups, icons and labels keep their own opacity.",
-            [32, 303, w - 30, 320],
+            [32, 358 + y_off, w - 30, 375 + y_off],
             9.,
             false,
             dim,
             0,
         );
-        line(331);
+        line(386 + y_off);
         tx(
             if self.settings.expanded {
                 "⌄ Surface palette"
             } else {
                 "› Surface palette"
             },
-            [30, 337, w - 30, 364],
+            [30, 392 + y_off, w - 30, 419 + y_off],
             12.,
             false,
             dim,
             0,
         );
-        hit([20, 331, w - 20, 368], Action::Palette);
+        hit([20, 386 + y_off, w - 20, 423 + y_off], Action::Palette);
         if self.settings.expanded {
             let cell = (w - 64) / 3;
             for (i, theme) in THEMES.iter().enumerate() {
@@ -517,7 +638,7 @@ impl App {
                 } else {
                     rgb(248, 250, 253)
                 };
-                let y = 376 + (i / 3) as i32 * 36;
+                let y = 431 + y_off + (i / 3) as i32 * 36;
                 let chip = [
                     x as f32,
                     (y - scroll) as f32,
@@ -558,7 +679,7 @@ impl App {
                 hit([x, y, x + width, y + 29], Action::Theme(i));
             }
         }
-        let start = 400 + extra;
+        let start = 455 + extra + y_off;
         tx(
             "A P P  L A Y O U T",
             [25, start - 20, w - 25, start - 4],
@@ -567,8 +688,8 @@ impl App {
             dim,
             0,
         );
-        round([16, start, w - 16, start + 260], 16., 10, false);
-        round([16, start, w - 16, start + 260], 16., 35, true);
+        round([16, start, w - 16, start + 420], 16., 10, false);
+        round([16, start, w - 16, start + 420], 16., 35, true);
         tx(
             "Columns",
             [28, start + 3, w - 140, start + 26],
@@ -630,7 +751,7 @@ impl App {
             dim,
             2,
         );
-        let fill = 28. + (w - 92) as f32 * (self.dock.icon_size - 36) as f32 / 24.;
+        let fill = 28. + (w - 92) as f32 * (self.dock.icon_size - 32) as f32 / 32.;
         c.round(
             [
                 28.,
@@ -680,19 +801,89 @@ impl App {
         );
         hit([22, start + 68, w - 60, start + 99], Action::Icon);
         line(start + 100);
+        tx(
+            "Dock magnification",
+            [28, start + 100, w - 80, start + 140],
+            11.5,
+            false,
+            white,
+            0,
+        );
+        toggle(start + 100, self.dock.effective_magnification());
+        hit([w - 76, start + 100, w - 20, start + 140], Action::Magnification);
+        line(start + 140);
+
+        let prof_y = start + 140;
+        tx(
+            "Magnification curve",
+            [28, prof_y, w - 170, prof_y + 40],
+            11.5,
+            false,
+            white,
+            0,
+        );
+        let accent = self.accent_color;
+        let profiles = [
+            ("Parabolic", crate::model::MagnificationProfile::Parabolic, w - 150, 68),
+            ("Gaussian", crate::model::MagnificationProfile::Gaussian, w - 76, 56),
+        ];
+        for (name, prof_val, bx, bw) in profiles {
+            let active = self.dock.magnification_profile == prof_val;
+            c.round(
+                [
+                    bx as f32,
+                    (prof_y + 8 - scroll) as f32,
+                    (bx + bw) as f32,
+                    (prof_y + 32 - scroll) as f32,
+                ],
+                12.,
+                if active { accent } else { 0xffffff },
+                if active { 180 } else { 28 },
+                false,
+                false,
+            );
+            tx(
+                name,
+                [bx, prof_y + 10, bx + bw, prof_y + 30],
+                10.,
+                false,
+                if active { 0xffffff } else { white },
+                1,
+            );
+            hit([bx, prof_y + 8, bx + bw, prof_y + 32], Action::Profile(prof_val));
+        }
+        line(prof_y + 40);
+
         for (label, on, y, action) in [
-            ("Sync Desktop items", self.dock.sync_desktop, start + 180, Action::Desktop),
+            (
+                "Auto-hide dock",
+                self.dock.effective_auto_hide(),
+                start + 180,
+                Action::AutoHide,
+            ),
+            (
+                "Intelli-hide dock",
+                self.dock.effective_intelli_hide(),
+                start + 220,
+                Action::IntelliHide,
+            ),
             (
                 "Show labels",
                 self.dock.show_labels,
-                start + 100,
+                start + 260,
                 Action::Labels,
             ),
             (
                 "Show search",
                 self.dock.show_search,
-                start + 140,
+                start + 300,
                 Action::Search,
+            ),
+            (
+                "Sync Desktop items",
+                self.dock.sync_desktop,
+                start + 340,
+                Action::Desktop,
             ),
         ] {
             tx(label, [28, y, w - 80, y + 40], 11.5, false, white, 0);
@@ -700,7 +891,37 @@ impl App {
             hit([w - 76, y, w - 20, y + 40], action);
             line(y + 40);
         }
-        let footer_y = start + 236;
+        let edge_y = start + 380;
+        tx("Screen edge", [28, edge_y, w - 240, edge_y + 36], 11.5, false, white, 0);
+        let edges = [
+            ("Bottom", crate::model::ScreenEdge::Bottom),
+            ("Top", crate::model::ScreenEdge::Top),
+            ("Left", crate::model::ScreenEdge::Left),
+            ("Right", crate::model::ScreenEdge::Right),
+        ];
+        let btn_w = 48;
+        let btn_start = w - 224;
+        for (i, (name, edge_val)) in edges.iter().enumerate() {
+            let bx = btn_start + i as i32 * 50;
+            let active = self.dock.effective_screen_edge() == *edge_val;
+            c.round(
+                [
+                    bx as f32,
+                    (edge_y + 6 - scroll) as f32,
+                    (bx + btn_w) as f32,
+                    (edge_y + 30 - scroll) as f32,
+                ],
+                12.,
+                if active { accent } else { 0xffffff },
+                if active { 180 } else { 28 },
+                false,
+                false,
+            );
+            tx(name, [bx, edge_y + 8, bx + btn_w, edge_y + 28], 10., false, if active { 0xffffff } else { white }, 1);
+            hit([bx, edge_y + 6, bx + btn_w, edge_y + 30], Action::Edge(*edge_val));
+        }
+        line(edge_y + 36);
+        let footer_y = start + 436;
         tx(
             "Lumen · Native dock",
             [27, footer_y, w - 110, footer_y + 27],
@@ -795,20 +1016,35 @@ impl App {
         let t = ((x - 28) as f32 / (w - 92).max(1) as f32).clamp(0., 1.);
         let mut layout = false;
         match action {
+            Action::UpgradePro => {
+                crate::license::open_store_purchase();
+                return;
+            }
             Action::Close => {
                 ShowWindow(self.settings.hwnd, SW_HIDE);
                 self.settings.frame = None;
                 self.settings.backdrop = None;
                 self.settings.content_cache = None;
+                self.check_auto_hide(self.hwnd);
                 return;
             }
-            Action::Frosted => self.dock.frosted = !self.dock.frosted,
-            Action::Tint => self.dock.tint = (t * 100.).round(),
+            Action::Tint => {
+                let new_tint = (t * 100.).round();
+                if new_tint > 0.0 && !crate::license::is_tint_allowed(new_tint) {
+                    crate::license::open_store_purchase();
+                    return;
+                }
+                self.dock.tint = new_tint;
+            }
             Action::Strength => self.dock.frost_strength = (t * 100.).round(),
             Action::Blur => self.dock.blur = (t * 80.).round(),
             Action::Opacity => self.dock.opacity = (t * 100.).round(),
             Action::Palette => self.settings.expanded = !self.settings.expanded,
             Action::Theme(i) => {
+                if i > 0 && !crate::license::is_theme_allowed(THEMES[i].0) {
+                    crate::license::open_store_purchase();
+                    return;
+                }
                 if THEMES[i].0 == "custom" {
                     PostMessageW(
                         self.settings.hwnd,
@@ -830,7 +1066,7 @@ impl App {
                 layout = true;
             }
             Action::Icon => {
-                self.dock.icon_size = 36 + (t * 24.).round() as i32;
+                self.dock.icon_size = 32 + (t * 32.).round() as i32;
                 layout = true;
             }
             Action::Labels => self.dock.show_labels = !self.dock.show_labels,
@@ -838,6 +1074,66 @@ impl App {
             Action::Desktop => {
                 self.dock.sync_desktop = !self.dock.sync_desktop;
                 self.sync_desktop_items(self.hwnd);
+            }
+            Action::Magnification => {
+                if !crate::license::is_magnification_allowed() {
+                    crate::license::open_store_purchase();
+                    return;
+                }
+                self.dock.magnification = !self.dock.magnification;
+                if !self.dock.magnification {
+                    self.motion.magnification_cursor = None;
+                    self.motion.retarget(self.now());
+                }
+                layout = true;
+            }
+            Action::Profile(profile) => {
+                if !crate::license::is_magnification_allowed() {
+                    crate::license::open_store_purchase();
+                    return;
+                }
+                self.dock.magnification_profile = profile;
+                self.motion.magnification_profile = profile;
+                layout = true;
+            }
+            Action::AutoHide => {
+                if !crate::license::is_auto_hide_allowed() {
+                    crate::license::open_store_purchase();
+                    return;
+                }
+                self.dock.auto_hide = !self.dock.auto_hide;
+                if self.dock.auto_hide || self.dock.intelli_hide {
+                    self.align_to_edge(self.hwnd);
+                    SetTimer(self.hwnd, AUTO_HIDE_TIMER, 100, None);
+                } else {
+                    KillTimer(self.hwnd, AUTO_HIDE_TIMER);
+                    self.motion.hide_offset.snap(0.);
+                    self.align_to_edge(self.hwnd);
+                }
+            }
+            Action::IntelliHide => {
+                if !crate::license::is_auto_hide_allowed() {
+                    crate::license::open_store_purchase();
+                    return;
+                }
+                self.dock.intelli_hide = !self.dock.intelli_hide;
+                if self.dock.auto_hide || self.dock.intelli_hide {
+                    self.align_to_edge(self.hwnd);
+                    SetTimer(self.hwnd, AUTO_HIDE_TIMER, 100, None);
+                } else {
+                    KillTimer(self.hwnd, AUTO_HIDE_TIMER);
+                    self.motion.hide_offset.snap(0.);
+                    self.align_to_edge(self.hwnd);
+                }
+            }
+            Action::Edge(edge) => {
+                if !crate::license::is_edge_allowed(edge) {
+                    crate::license::open_store_purchase();
+                    return;
+                }
+                self.dock.screen_edge = edge;
+                layout = true;
+                self.align_to_edge(self.hwnd);
             }
             Action::Quit => {
                 PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
@@ -885,6 +1181,7 @@ unsafe extern "system" fn settings_proc(
                 app.dock.light = crate::accent::light(color);
                 app.background_key.clear();
                 app.overlay = None;
+                app.settings.content_cache = None;
                 let root = app.hwnd;
                 app.rebuild_style(root);
                 app.save();
@@ -995,6 +1292,10 @@ unsafe extern "system" fn settings_proc(
                 })
                 .map(|h| h.action);
             if let Some(a) = action {
+                if matches!(a, Action::Tint) && !crate::license::is_tint_allowed(1.0) {
+                    crate::license::open_store_purchase();
+                    return 0;
+                }
                 if matches!(
                     a,
                     Action::Tint | Action::Strength | Action::Blur | Action::Opacity | Action::Icon
@@ -1048,9 +1349,11 @@ unsafe extern "system" fn settings_proc(
             if app.settings.scrollbar_drag.take().is_some() {
                 ReleaseCapture();
             }
-            if app.settings.dragging.take().is_some() {
+            if let Some(action) = app.settings.dragging.take() {
                 ReleaseCapture();
-                app.settings_changed(false, true);
+                let layout = matches!(action, Action::Icon);
+                let blur = matches!(action, Action::Blur);
+                app.settings_changed(layout, blur);
                 app.save();
             }
             0
@@ -1108,6 +1411,8 @@ unsafe extern "system" fn settings_proc(
             app.settings.frame = None;
             app.settings.backdrop = None;
             app.settings.content_cache = None;
+            let root = app.hwnd;
+            app.check_auto_hide(root);
             0
         }
         WM_CLOSE => {
@@ -1115,6 +1420,8 @@ unsafe extern "system" fn settings_proc(
             app.settings.frame = None;
             app.settings.backdrop = None;
             app.settings.content_cache = None;
+            let root = app.hwnd;
+            app.check_auto_hide(root);
             0
         }
         WM_DESTROY => {

@@ -248,6 +248,16 @@ impl State {
                     rect: r,
                     action: Action::Toggle,
                 });
+            } else if slot == -1 {
+                self.buttons.push(Button {
+                    rect: r,
+                    action: Action::Previous,
+                });
+            } else if slot == 1 {
+                self.buttons.push(Button {
+                    rect: r,
+                    action: Action::Next,
+                });
             }
         }
         // Pre-warm transition lean variants when idle so Next/Previous transitions
