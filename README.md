@@ -42,9 +42,14 @@
 * **Đĩa than xoay 3D Coverflow:** Đồng bộ ảnh bìa Album, tên bài hát, nghệ sĩ và thanh tua nhạc chống nhảy vị trí (Seek debounce).
 * **Chuyển nguồn 1-click:** Nút chuyển đổi nhanh giữa Spotify / Universal SMTC và YouTube Music.
 
-### 4. Hệ Thống Tiện Ích Đa Dạng (Desktop Widgets Suite)
-* **Clock & Calendar:** Đồng hồ và lịch tối giản, tinh tế.
-* **System Control Center:** Bảng điều khiển nhanh âm lượng, độ sáng màn hình, mic thoại và các thiết bị âm thanh.
+### 4. Hệ Thống Tiện Ích Đa Dạng (10+ Desktop Widgets Suite)
+* **System Resource Monitor (sysmon):** Theo dõi CPU, RAM, và Ổ đĩa C: thời gian thực với biểu đồ sóng Sparkline mượt mà 120Hz.
+* **Weather & Forecast (weather):** Dự báo thời tiết 3 ngày, nhiệt độ, độ ẩm, gió và chuyển đổi tức thì giữa °C và °F.
+* **Focus & Pomodoro Timer (pomodoro):** Bộ đếm thời gian tập trung 25/5 chuẩn Pomodoro, chuông báo hoàn thành và huy hiệu kỷ lục ngày.
+* **Battery & Power Hub (battery):** Viên pin 3D hiệu ứng kính lỏng với đèn sạc nhanh, ước tính thời lượng pin còn lại và thời gian chạy máy (System Uptime).
+* **System Control Center (controls):** Bảng điều khiển âm lượng phản hồi 0ms siêu tốc (Fast-Path COM) cùng bộ đệm Backdrop Blit Caching triệt tiêu giật lag.
+* **Universal Media (music):** Trình phát nhạc đĩa than 3D Coverflow đồng bộ Spotify & WinRT SMTC.
+* **Clock & Calendar:** Đồng hồ và lịch đa giao diện, tối giản và tinh tế.
 * **Sticky Notes:** Ghi chú nhanh trên nền kính mờ với bộ typography chuyên dụng.
 
 ---

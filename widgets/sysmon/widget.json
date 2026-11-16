@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "sysmon",
+  "name": "System Monitor",
+  "description": "Real-time CPU, RAM, and storage performance with fluid glass sparklines.",
+  "icon": "activity",
+  "accent": "#06b6d4",
+  "order": 50,
+  "runtime": "native",
+  "hasSettings": false,
+  "surface": "desktop",
+  "nativeEntry": "native/mod.rs"
+}

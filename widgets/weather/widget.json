@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "weather",
+  "name": "Weather & Forecast",
+  "description": "Live temperature, atmospheric conditions, and 3-day desktop forecast.",
+  "icon": "cloud-sun",
+  "accent": "#38bdf8",
+  "order": 60,
+  "runtime": "native",
+  "hasSettings": false,
+  "surface": "desktop",
+  "nativeEntry": "native/mod.rs"
+}

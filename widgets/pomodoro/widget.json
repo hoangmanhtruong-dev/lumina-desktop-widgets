@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "pomodoro",
+  "name": "Focus & Pomodoro",
+  "description": "Fluid 25/5 focus intervals, stopwatch, and desktop mindfulness.",
+  "icon": "timer",
+  "accent": "#ef4444",
+  "order": 70,
+  "runtime": "native",
+  "hasSettings": false,
+  "surface": "desktop",
+  "nativeEntry": "native/mod.rs"
+}
