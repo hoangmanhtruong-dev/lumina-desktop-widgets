@@ -4,12 +4,19 @@ use std::{
     ffi::c_void,
     mem::{size_of, transmute_copy, zeroed},
     ptr::{null, null_mut},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicIsize, Ordering},
+        mpsc, Arc,
+    },
 };
 use windows_sys::{
     core::GUID,
-    Win32::{Devices::Display::*, Foundation::*, Graphics::Gdi::*, System::Com::*},
+    Win32::{
+        Devices::Display::*, Foundation::*, Graphics::Gdi::*, System::Com::*,
+        UI::WindowsAndMessaging::{PostMessageW, WM_APP},
+    },
 };
+pub const WORKER_REPLY: u32 = WM_APP + 180;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Device {
     pub id: String,
@@ -45,12 +52,15 @@ pub struct Command {
 pub struct Worker {
     tx: mpsc::Sender<Option<Command>>,
     pub rx: mpsc::Receiver<Snapshot>,
+    target: Arc<AtomicIsize>,
 }
 impl Worker {
     pub fn new(root: &std::path::Path) -> Result<Self, String> {
         let root = root.to_path_buf();
         let (tx, requests) = mpsc::channel::<Option<Command>>();
         let (results, rx) = mpsc::channel();
+        let target = Arc::new(AtomicIsize::new(0));
+        let worker_target = target.clone();
         std::thread::Builder::new()
             .name("lumen-controls".into())
             .spawn(move || unsafe {
@@ -59,11 +69,69 @@ impl Worker {
                 let initialized = CoInitializeEx(null(), COINIT_MULTITHREADED as u32) >= 0;
                 let mut last_snapshot: Option<Snapshot> = None;
                 while let Ok(command) = requests.recv() {
+                    let is_volume = command.as_ref().is_some_and(|c| c.control.kind.is_volume());
+                    let is_mute = command.as_ref().is_some_and(|c| {
+                        matches!(c.control.kind, Kind::Mute | Kind::MicMute)
+                    });
+                    if is_volume {
+                        let c = command.as_ref().unwrap();
+                        let flow = if c.control.kind.is_input() { 1 } else { 0 };
+                        let mut state = last_snapshot.clone().unwrap_or_default();
+                        state.errors.clear();
+                        match set_volume_fast(flow, c.value) {
+                            Ok(vol) => {
+                                if flow == 1 {
+                                    state.mic_volume = Some(vol);
+                                } else {
+                                    state.volume = Some(vol);
+                                }
+                            }
+                            Err(e) => {
+                                state.errors.insert(0, e);
+                            }
+                        }
+                        last_snapshot = Some(state.clone());
+                        if results.send(state).is_err() {
+                            break;
+                        }
+                        let hwnd = worker_target.load(Ordering::Acquire) as HWND;
+                        if !hwnd.is_null() {
+                            PostMessageW(hwnd, WORKER_REPLY, 0, 0);
+                        }
+                        continue;
+                    }
+                    if is_mute {
+                        let c = command.as_ref().unwrap();
+                        let flow = if c.control.kind.is_input() { 1 } else { 0 };
+                        let mut state = last_snapshot.clone().unwrap_or_default();
+                        state.errors.clear();
+                        match set_mute_fast(flow, c.value > 0.) {
+                            Ok(muted) => {
+                                if flow == 1 {
+                                    state.mic_muted = muted;
+                                } else {
+                                    state.muted = muted;
+                                }
+                            }
+                            Err(e) => {
+                                state.errors.insert(0, e);
+                            }
+                        }
+                        last_snapshot = Some(state.clone());
+                        if results.send(state).is_err() {
+                            break;
+                        }
+                        let hwnd = worker_target.load(Ordering::Acquire) as HWND;
+                        if !hwnd.is_null() {
+                            PostMessageW(hwnd, WORKER_REPLY, 0, 0);
+                        }
+                        continue;
+                    }
                     let error = command.as_ref().and_then(|c| execute(c).err());
                     let audio_only = command.as_ref().is_some_and(|c| {
                         !matches!(c.control.kind, Kind::Display | Kind::Hdr | Kind::Source)
                     });
-                    let mut state = match (audio_only, last_snapshot.take()) {
+                    let mut state = match (audio_only, last_snapshot.clone()) {
                         (true, Some(prev)) => snapshot_audio_only(prev),
                         _ => snapshot(),
                     };
@@ -74,13 +142,20 @@ impl Worker {
                     if results.send(state).is_err() {
                         break;
                     }
+                    let hwnd = worker_target.load(Ordering::Acquire) as HWND;
+                    if !hwnd.is_null() {
+                        PostMessageW(hwnd, WORKER_REPLY, 0, 0);
+                    }
                 }
                 if initialized {
                     CoUninitialize();
                 }
             })
             .map_err(|error| error.to_string())?;
-        Ok(Self { tx, rx })
+        Ok(Self { tx, rx, target })
+    }
+    pub fn attach(&self, hwnd: HWND) {
+        self.target.store(hwnd as isize, Ordering::Release);
     }
     pub fn read(&self) {
         let _ = self.tx.send(None);
@@ -268,6 +343,85 @@ unsafe fn audio(
     let get: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 = method(volume.0, 15);
     hr(get(volume.0, &mut muted))?;
     Ok((devices, Some((level * 100.).round()), muted != 0))
+}
+pub unsafe fn set_volume_fast(flow: i32, value: f32) -> Result<f32, String> {
+    if !value.is_finite() || !(0.0..=100.0).contains(&value) {
+        return Err("Invalid volume value".into());
+    }
+    let enumerator = create(
+        0xbcde0395_e52f_467c_8e3d_c4579291692e,
+        0xa95664d2_9614_4f35_a746_de8db63617e6,
+    )?;
+    let mut default = Com(null_mut());
+    let get_default: unsafe extern "system" fn(*mut c_void, i32, i32, *mut *mut c_void) -> i32 =
+        method(enumerator.0, 4);
+    hr(get_default(enumerator.0, flow, 1, &mut default.0))?;
+    if default.0.is_null() {
+        return Err("No default audio device is available".into());
+    }
+    let mut volume = Com(null_mut());
+    let activate: unsafe extern "system" fn(
+        *mut c_void,
+        *const GUID,
+        u32,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> i32 = method(default.0, 3);
+    hr(activate(
+        default.0,
+        &GUID::from_u128(0x5cdf2c82_841e_4546_9722_0cf74078229a),
+        CLSCTX_ALL,
+        null_mut(),
+        &mut volume.0,
+    ))?;
+    let set: unsafe extern "system" fn(*mut c_void, f32, *const GUID) -> i32 =
+        method(volume.0, 7);
+    hr(set(volume.0, value / 100., null()))?;
+    let mut level = 0.;
+    let get: unsafe extern "system" fn(*mut c_void, *mut f32) -> i32 = method(volume.0, 9);
+    if get(volume.0, &mut level) >= 0 {
+        Ok((level * 100.).round())
+    } else {
+        Ok(value.round())
+    }
+}
+pub unsafe fn set_mute_fast(flow: i32, muted: bool) -> Result<bool, String> {
+    let enumerator = create(
+        0xbcde0395_e52f_467c_8e3d_c4579291692e,
+        0xa95664d2_9614_4f35_a746_de8db63617e6,
+    )?;
+    let mut default = Com(null_mut());
+    let get_default: unsafe extern "system" fn(*mut c_void, i32, i32, *mut *mut c_void) -> i32 =
+        method(enumerator.0, 4);
+    hr(get_default(enumerator.0, flow, 1, &mut default.0))?;
+    if default.0.is_null() {
+        return Err("No default audio device is available".into());
+    }
+    let mut volume = Com(null_mut());
+    let activate: unsafe extern "system" fn(
+        *mut c_void,
+        *const GUID,
+        u32,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> i32 = method(default.0, 3);
+    hr(activate(
+        default.0,
+        &GUID::from_u128(0x5cdf2c82_841e_4546_9722_0cf74078229a),
+        CLSCTX_ALL,
+        null_mut(),
+        &mut volume.0,
+    ))?;
+    let set: unsafe extern "system" fn(*mut c_void, i32, *const GUID) -> i32 =
+        method(volume.0, 14);
+    hr(set(volume.0, if muted { 1 } else { 0 }, null()))?;
+    let mut result = 0;
+    let get: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 = method(volume.0, 15);
+    if get(volume.0, &mut result) >= 0 {
+        Ok(result != 0)
+    } else {
+        Ok(muted)
+    }
 }
 #[repr(C)]
 struct Advanced {
@@ -525,14 +679,26 @@ pub unsafe fn execute(command: &Command) -> Result<(), String> {
             Ok(())
         }
         _ => {
-            audio(
-                Some(command),
-                if command.control.kind.is_input() {
-                    1
-                } else {
-                    0
-                },
-            )?;
+            if command.control.kind.is_volume() {
+                set_volume_fast(
+                    if command.control.kind.is_input() { 1 } else { 0 },
+                    command.value,
+                )?;
+            } else if command.control.kind == Kind::Mute || command.control.kind == Kind::MicMute {
+                set_mute_fast(
+                    if command.control.kind.is_input() { 1 } else { 0 },
+                    command.value > 0.,
+                )?;
+            } else {
+                audio(
+                    Some(command),
+                    if command.control.kind.is_input() {
+                        1
+                    } else {
+                        0
+                    },
+                )?;
+            }
             Ok(())
         }
     }
@@ -637,6 +803,14 @@ mod tests {
                 value: 101.
             })
             .is_err());
+        }
+    }
+    #[test]
+    fn set_volume_fast_rejects_out_of_bounds() {
+        unsafe {
+            assert!(set_volume_fast(0, f32::NAN).is_err());
+            assert!(set_volume_fast(0, -0.1).is_err());
+            assert!(set_volume_fast(0, 100.1).is_err());
         }
     }
     #[test]

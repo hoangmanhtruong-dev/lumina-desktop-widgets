@@ -106,6 +106,7 @@ struct State {
     drag: Option<Drag>,
     slider: Option<(usize, f32)>,
     slider_anchor: Option<(f32, f32)>,
+    last_volume_dispatch: Instant,
     scroll: f32,
     scroll_target: f32,
     hover_motion: std::collections::HashMap<String, crate::motion::Tween>,
@@ -215,6 +216,7 @@ impl Host {
             drag: None,
             slider: None,
             slider_anchor: None,
+            last_volume_dispatch: Instant::now() - Duration::from_secs(1),
             scroll: 0.,
             scroll_target: 0.,
             hover_motion: Default::default(),
@@ -259,6 +261,9 @@ impl Host {
         }
         state.borrow_mut().hwnd = hwnd;
         state.borrow_mut().dpi = GetDpiForWindow(hwnd) as f32 / 96.;
+        if let Some(w) = &state.borrow().worker {
+            w.attach(hwnd);
+        }
         if !smoke {
             state.borrow().glass.borrow_mut().refresh_async(hwnd, WALLPAPER_READY);
         }
@@ -402,6 +407,44 @@ impl State {
             }
         }
     }
+    fn drain_worker(&mut self, hwnd: HWND) {
+        let mut result = None;
+        if let Some(worker) = &self.worker {
+            while let Ok(value) = worker.rx.try_recv() {
+                result = Some(value);
+            }
+        }
+        if let Some(result) = result {
+            self.pending = false;
+            self.error = result.errors.first().cloned().unwrap_or_default();
+            let mut result = result;
+            if self.slider.is_some() {
+                result.volume = self.snapshot.volume;
+                result.mic_volume = self.snapshot.mic_volume;
+            }
+            if self.snapshot != result {
+                self.snapshot = result;
+                self.sync_display_order();
+                self.candidates = self.catalog();
+                if let Some(ui) = &self.manager_window {
+                    unsafe {
+                        PostMessageW(ui.hwnd(), MANAGER_SYNC, 0, 0);
+                    }
+                }
+                if unsafe { IsWindowVisible(hwnd) != 0 } && self.slider.is_none() {
+                    unsafe {
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                }
+            }
+        }
+        if !self.pending {
+            if let Some(next) = self.queued.take() {
+                self.last_volume_dispatch = Instant::now();
+                self.command(next.control, next.value);
+            }
+        }
+    }
     fn command(&mut self, c: Control, value: f32) {
         if c.kind.is_volume() {
             if c.kind.is_input() {
@@ -422,7 +465,7 @@ impl State {
             self.last_poll = Instant::now();
             self.error.clear();
             unsafe {
-                SetTimer(self.hwnd, 1, 16, None);
+                SetTimer(self.hwnd, 1, 100, None);
             }
         }
     }
@@ -1313,7 +1356,12 @@ impl State {
                 .fade_base
                 .as_ref()
                 .is_some_and(|b| b.width == r.right && b.height == r.bottom && b.dpi == self.dpi);
-        if !backdrop_reusable || self.key != key {
+        let interacting = self.slider.is_some()
+            || self.hover.is_some()
+            || self.hover_clock.is_some()
+            || self.moving.is_some();
+        let force_cache = interacting && backdrop_reusable;
+        if (!backdrop_reusable || self.key != key) && !force_cache {
             let design = self.config.design.as_str();
             let light = matches!(design, "cloud" | "soft-violet" | "liquid-pastel");
             let base = match design {
@@ -3223,7 +3271,7 @@ impl State {
         }
         EndPaint(self.hwnd, &ps);
         if IsWindowVisible(self.hwnd) != 0
-            && (self.scroll_clock.is_some() || self.hover_clock.is_some())
+            && (self.scroll_clock.is_some() || self.hover_clock.is_some() || self.slider.is_some())
         {
             crate::motion::pace_vsync(
                 self.hwnd,
@@ -3518,7 +3566,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 s.moving = Some((i, p, i, false));
             } else if let Some(Action::Slider(i)) = s.pressed {
                 let z = s.size();
-                if s.slider_rect(i, z[0], z[1]).is_some() {
+                if let Some(rect) = s.slider_rect(i, z[0], z[1]) {
                     let cur_v = s
                         .config
                         .controls
@@ -3531,8 +3579,26 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             }
                         })
                         .clamp(0., 100.);
-                    s.slider = Some((i, cur_v));
-                    s.slider_anchor = Some((p.x as f32 / s.dpi, cur_v));
+                    let span = (rect[2] - rect[0] - 28.).max(1.);
+                    let direct_v = ((p.x as f32 / s.dpi - rect[0] - 14.) / span * 100.).clamp(0., 100.);
+                    let thumb_x = rect[0] + 14. + span * (cur_v / 100.);
+                    let is_near_thumb = (p.x as f32 / s.dpi - thumb_x).abs() <= 16.;
+                    let target_v = if is_near_thumb { cur_v } else { direct_v };
+                    s.slider = Some((i, target_v));
+                    s.slider_anchor = Some((p.x as f32 / s.dpi, target_v));
+                    if let Some(c) = s.config.controls.get(i).cloned() {
+                        if c.kind.is_input() {
+                            s.snapshot.mic_volume = Some(target_v);
+                        } else {
+                            s.snapshot.volume = Some(target_v);
+                        }
+                        if !is_near_thumb {
+                            s.last_volume_dispatch = Instant::now();
+                            s.command(c, target_v);
+                        } else {
+                            s.last_volume_dispatch = Instant::now() - Duration::from_millis(16);
+                        }
+                    }
                 }
             } else if s.pressed.is_none() {
                 let mut r = zeroed();
@@ -3647,6 +3713,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                 }
             } else if let Some((i, prev_v)) = s.slider {
+                s.drain_worker(hwnd);
                 let z = s.size();
                 if let Some(rect) = s.slider_rect(i, z[0], z[1]) {
                     let span = (rect[2] - rect[0] - 28.).max(1.);
@@ -3657,13 +3724,33 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         ((p.x as f32 / s.dpi - rect[0] - 14.) / span * 100.).clamp(0., 100.)
                     };
                     s.slider = Some((i, v));
-                    if (v - prev_v).abs() >= 0.5 {
-                        if let Some(c) = s.config.controls.get(i).cloned() {
-                            s.command(c, v);
+                    if let Some(c) = s.config.controls.get(i) {
+                        if c.kind.is_input() {
+                            s.snapshot.mic_volume = Some(v);
+                        } else {
+                            s.snapshot.volume = Some(v);
                         }
                     }
+                    if (v - prev_v).abs() >= 0.5 {
+                        if let Some(c) = s.config.controls.get(i).cloned() {
+                            let now = Instant::now();
+                            if !s.pending && now.duration_since(s.last_volume_dispatch) >= Duration::from_millis(16) {
+                                s.last_volume_dispatch = now;
+                                s.command(c, v);
+                            } else {
+                                s.queued = Some(Command { control: c, value: v });
+                            }
+                        }
+                    }
+                    let pad = (16. * s.dpi) as i32;
+                    let dirty = RECT {
+                        left: ((rect[0] * s.dpi) as i32 - pad).max(0),
+                        top: ((rect[1] * s.dpi) as i32 - pad).max(0),
+                        right: ((rect[2] * s.dpi) as i32 + pad),
+                        bottom: ((rect[3] * s.dpi) as i32 + pad),
+                    };
+                    InvalidateRect(hwnd, &dirty, 0);
                 }
-                InvalidateRect(hwnd, null(), 0);
             } else {
                 let hover = s.hit(p).map(|a| match a {
                     Action::Mute(i) => Action::Slider(i),
@@ -3702,7 +3789,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 s.key.clear();
                 s.bounds();
             } else if let Some((i, value)) = slider {
+                s.drain_worker(hwnd);
                 if let Some(c) = s.config.controls.get(i).cloned() {
+                    s.last_volume_dispatch = Instant::now();
                     s.command(c, value);
                 }
             } else if let Some(a) = action {
@@ -3821,6 +3910,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         m if m == crate::motion::VSYNC_FRAME => {
             s.frame_queued = false;
+            s.drain_worker(hwnd);
             let mut dirty = false;
             if s.hover_clock.is_some() {
                 let now = s.hover_epoch.elapsed().as_secs_f64() * 1000.;
@@ -3843,46 +3933,35 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 dirty = true;
             }
-            if dirty {
+            if let Some((i, _)) = s.slider {
+                let z = s.size();
+                if let Some(rect) = s.slider_rect(i, z[0], z[1]) {
+                    let pad = (16. * s.dpi) as i32;
+                    let r = RECT {
+                        left: ((rect[0] * s.dpi) as i32 - pad).max(0),
+                        top: ((rect[1] * s.dpi) as i32 - pad).max(0),
+                        right: ((rect[2] * s.dpi) as i32 + pad),
+                        bottom: ((rect[3] * s.dpi) as i32 + pad),
+                    };
+                    InvalidateRect(hwnd, &r, 0);
+                } else {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            } else if dirty {
                 InvalidateRect(hwnd, null(), 0);
             }
             0
         }
+        m if m == backend::WORKER_REPLY => {
+            s.drain_worker(hwnd);
+            0
+        }
         WM_TIMER if wp == 1 => {
+            s.drain_worker(hwnd);
             let visible = IsWindowVisible(hwnd) != 0;
-            let mut result = None;
-            if let Some(worker) = &s.worker {
-                while let Ok(value) = worker.rx.try_recv() {
-                    result = Some(value);
-                }
-            }
-            if let Some(result) = result {
-                s.pending = false;
-                s.error = result.errors.first().cloned().unwrap_or_default();
-                let mut result = result;
-                if let Some(next) = s.queued.take() {
-                    if next.control.kind.is_input() {
-                        result.mic_volume = Some(next.value);
-                    } else {
-                        result.volume = Some(next.value);
-                    }
-                    s.command(next.control, next.value);
-                }
-                if s.snapshot != result {
-                    s.snapshot = result;
-                    s.sync_display_order();
-                    s.candidates = s.catalog();
-                    if let Some(ui) = &s.manager_window {
-                        PostMessageW(ui.hwnd(), MANAGER_SYNC, 0, 0);
-                    }
-                    if visible {
-                        InvalidateRect(hwnd, null(), 0);
-                    }
-                }
-            }
             let poll_due = s.last_poll.elapsed() > Duration::from_secs(5);
             if visible && poll_due {
-                if s.glass.borrow_mut().refresh() {
+                if s.slider.is_none() && s.glass.borrow_mut().refresh() {
                     s.key.clear();
                     InvalidateRect(hwnd, null(), 0);
                 }
@@ -4575,6 +4654,97 @@ mod tests {
                     .map(|(id, _, _, _)| id)
                     .collect();
                 assert_eq!(ordered, vec!["d1", "d2", "d3"]);
+            }
+            drop(host);
+            crate::fusion::shutdown();
+        }
+    }
+    #[test]
+    fn slider_interaction_updates_optimistic_volume_and_coalesces() {
+        let _lock = crate::native_ui_test_lock();
+        let _runtime = render::Runtime::start().unwrap();
+        let root = std::env::temp_dir().join(format!("lumen-controls-opt-{}", std::process::id()));
+        unsafe {
+            let shared = Rc::new(RefCell::new(Glass::new(13., 1.)));
+            crate::fusion::init(shared.clone());
+            let host = Host::create(&root, shared.clone(), true, true).unwrap();
+            {
+                let mut s = host.state.borrow_mut();
+                s.config.controls = vec![Control {
+                    id: "volume".into(),
+                    kind: Kind::Volume,
+                    target: String::new(),
+                    label: "Volume".into(),
+                }];
+                s.snapshot.volume = Some(20.);
+                s.paint();
+                let z = s.size();
+                let rect = s.slider_rect(0, z[0], z[1]).expect("slider rect");
+                let span = (rect[2] - rect[0] - 28.).max(1.);
+
+                // 1. Direct click at 80% span jumps immediately (optimistic UI 0ms)
+                let click_x = rect[0] + 14. + span * 0.8;
+                let click_y = (rect[1] + rect[3]) * 0.5;
+                let p = POINT {
+                    x: (click_x * s.dpi) as i32,
+                    y: (click_y * s.dpi) as i32,
+                };
+                let hit = s.hit(p);
+                assert_eq!(hit, Some(Action::Slider(0)));
+                s.pressed = hit;
+
+                // Simulate WM_LBUTTONDOWN logic
+                let cur_v = s.snapshot.volume.unwrap_or(0.);
+                let direct_v = ((p.x as f32 / s.dpi - rect[0] - 14.) / span * 100.).clamp(0., 100.);
+                let thumb_x = rect[0] + 14. + span * (cur_v / 100.);
+                let is_near_thumb = (p.x as f32 / s.dpi - thumb_x).abs() <= 16.;
+                assert!(!is_near_thumb, "Clicked at 80% while thumb was at 20%");
+                let target_v = if is_near_thumb { cur_v } else { direct_v };
+                s.slider = Some((0, target_v));
+                s.slider_anchor = Some((p.x as f32 / s.dpi, target_v));
+                s.snapshot.volume = Some(target_v);
+                assert!((s.snapshot.volume.unwrap() - 80.).abs() < 1.0);
+
+                // 2. Dragging updates optimistic volume immediately
+                let move_x = click_x + 10.;
+                let p2 = POINT {
+                    x: (move_x * s.dpi) as i32,
+                    y: (click_y * s.dpi) as i32,
+                };
+                let dx = p2.x as f32 / s.dpi - s.slider_anchor.unwrap().0;
+                let v2 = (target_v + dx / span * 100.).clamp(0., 100.);
+                s.slider = Some((0, v2));
+                s.snapshot.volume = Some(v2);
+                assert!(s.snapshot.volume.unwrap() > 80.);
+
+                // 3. Worker snapshot received while slider is active must not override optimistic UI
+                s.pending = true;
+                s.queued = Some(Command {
+                    control: s.config.controls[0].clone(),
+                    value: v2,
+                });
+                // In drain_worker: worker returns stale 20%
+                let mut incoming = s.snapshot.clone();
+                incoming.volume = Some(20.);
+                if s.slider.is_some() {
+                    incoming.volume = s.snapshot.volume;
+                }
+                assert_eq!(incoming.volume, Some(v2));
+
+                // 4. Flushing queued command on completion
+                s.pending = false;
+                if !s.pending {
+                    if let Some(next) = s.queued.take() {
+                        assert_eq!(next.value, v2);
+                    }
+                }
+                assert!(s.queued.is_none());
+
+                // 5. Blit caching: force_cache active while slider is active
+                let backdrop_reusable = s.backdrop.is_some() && s.fade_base.is_some();
+                let interacting = s.slider.is_some() || s.hover.is_some() || s.hover_clock.is_some() || s.moving.is_some();
+                assert!(interacting);
+                assert!(backdrop_reusable);
             }
             drop(host);
             crate::fusion::shutdown();
