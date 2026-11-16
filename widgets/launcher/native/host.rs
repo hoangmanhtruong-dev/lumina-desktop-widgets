@@ -298,7 +298,13 @@ impl App {
             Show(id) | Settings(id) => {
                 let settings = matches!(&action, Settings(_));
                 if id == "launcher" {
-                    ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                    let now = self.now();
+                    self.motion
+                        .hide_offset
+                        .target(0.0, now, 220., crate::motion::MOVE);
+                    self.arm_motion(self.hwnd);
+                    ShowWindow(self.hwnd, SW_SHOWNORMAL);
+                    SetForegroundWindow(self.hwnd);
                     apply_window_mode(self.hwnd, self.dock.floating, self.inspect);
                     InvalidateRect(self.hwnd, null(), 0);
                     if settings {
@@ -3109,7 +3115,16 @@ pub fn run() -> Result<(), String> {
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if !smoke {
-                let existing = FindWindowW(wide("LumenNativeDockWindow").as_ptr(), null());
+                let mut existing = FindWindowW(wide("LumenNativeDockWindow").as_ptr(), null());
+                if existing.is_null() {
+                    for _ in 0..6 {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        existing = FindWindowW(wide("LumenNativeDockWindow").as_ptr(), null());
+                        if !existing.is_null() {
+                            break;
+                        }
+                    }
+                }
                 if !existing.is_null() {
                     let mut sent = false;
                     let packages = crate::widget_packages::Registry::discover(&root);
@@ -3131,14 +3146,18 @@ pub fn run() -> Result<(), String> {
                     if !sent {
                         PostMessageW(existing, WM_APP + 32, 0, 0);
                     }
+                    ShowWindow(existing, SW_SHOWNORMAL);
+                    SetForegroundWindow(existing);
                     CloseHandle(mutex);
                     return Ok(());
                 }
             }
             CloseHandle(mutex);
-            return Err(
-                "The native dock is already running. Close it from its ··· menu first.".into(),
+            crate::logger::warn(
+                "app",
+                "The native dock mutex is already held, but the window handle was not responsive.",
             );
+            return Ok(());
         }
         let instance = GetModuleHandleW(null());
         let class = wide("LumenNativeDockWindow");
@@ -3301,7 +3320,7 @@ pub fn run() -> Result<(), String> {
         // A fresh layered window has no backing surface until its first upload.
         // Initialize it explicitly; later frames are driven by WM_PAINT/timers.
         app.borrow_mut().paint(hwnd);
-        println!(
+        crate::safe_println!(
             "native-dock-ready startup_ms={} items={} pid={} wallpaper_glass={}",
             app.borrow().started.elapsed().as_millis(),
             app.borrow().dock.items.len(),
@@ -3443,7 +3462,7 @@ unsafe fn report_metrics(seconds: f64, cpu_start: u64) {
         size_of::<MemoryCounters>() as u32,
     );
     let cpu = process_cpu().saturating_sub(cpu_start) as f64 / 10_000_000.0;
-    println!("native-dock-metrics working_set_mb={:.2} private_mb={:.2} process_cpu_percent={:.3} elapsed_s={:.2}",
+    crate::safe_println!("native-dock-metrics working_set_mb={:.2} private_mb={:.2} process_cpu_percent={:.3} elapsed_s={:.2}",
         memory.working_set as f64 / 1048576.0,memory.private_usage as f64 / 1048576.0,100.0*cpu/seconds.max(0.001),seconds);
 }
 

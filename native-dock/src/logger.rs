@@ -80,13 +80,24 @@ fn timestamp() -> String {
     }
 }
 
+/// Safely writes to stdout without panicking if stdout is disconnected or the pipe is closed.
+#[macro_export]
+macro_rules! safe_println {
+    ($($arg:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
 pub fn init(root: &Path) {
     let path = root.join("logs").join("lumen.log");
     let _ = LOGGER.get_or_init(|| Mutex::new(Logger::open(path)));
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
         log("panic", "FATAL", &panic_info.to_string());
-        prev(panic_info);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            prev(panic_info);
+        }));
     }));
     log(
         "app",

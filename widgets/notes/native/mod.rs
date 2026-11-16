@@ -336,7 +336,7 @@ impl Host {
             state.shadow = WindowShadow::new(hwnd);
             state.update_local_blur();
         }
-        println!(
+        crate::safe_println!(
             "native-notes-ready notes={} pid={}",
             s.borrow().board.notes.len(),
             std::process::id()

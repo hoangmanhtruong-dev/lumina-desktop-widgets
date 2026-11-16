@@ -11,7 +11,9 @@ import ctypes
 
 ROOT = Path(__file__).resolve().parent
 MANIFEST = ROOT / "native-dock" / "Cargo.toml"
-BINARY = ROOT / "native-dock" / "target" / "debug" / "lumen.exe"
+RELEASE_BINARY = ROOT / "native-dock" / "target" / "release" / "lumen.exe"
+DEBUG_BINARY = ROOT / "native-dock" / "target" / "debug" / "lumen.exe"
+BINARY = RELEASE_BINARY if RELEASE_BINARY.is_file() else DEBUG_BINARY
 
 
 def needs_build() -> bool:
@@ -76,6 +78,7 @@ def main() -> int:
         args.no_build = True
     environment = os.environ.copy()
     environment["LUMEN_PYTHON"] = sys.executable
+    environment["LUMINA_DEV_PRO"] = "1"
     try:
         if not (args.check or args.build_only or args.smoke_test):
             import startup_windows

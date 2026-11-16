@@ -86,7 +86,7 @@ pub fn current_tier() -> Tier {
         }
         let path = base.join("config").join("license.json");
         if path.is_file() {
-            if let Ok(bytes) = std::fs::read(path) {
+            if let Ok(bytes) = std::fs::read(&path) {
                 if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                     if val.get("tier").and_then(|t| t.as_str()) == Some("pro")
                         || val.get("pro").and_then(|p| p.as_bool()) == Some(true)
@@ -102,7 +102,37 @@ pub fn current_tier() -> Tier {
         }
     }
 
+    // In unpackaged/portable/developer mode, automatically default to Pro and ensure
+    // config/license.json is created so user workflows have full features out of the box.
+    if !is_msix_package() {
+        let root = crate::model::root();
+        let cfg_dir = root.join("config");
+        let license_path = cfg_dir.join("license.json");
+        if !license_path.exists() {
+            let _ = std::fs::create_dir_all(&cfg_dir);
+            let _ = std::fs::write(&license_path, b"{\"tier\": \"pro\", \"pro\": true}\n");
+        }
+        return Tier::Pro;
+    }
+
     Tier::Free
+}
+
+/// Returns true if running inside an MSIX / AppX package container (e.g. installed from Microsoft Store).
+pub fn is_msix_package() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentPackageFullName(
+            packageFullNameLength: *mut u32,
+            packageFullName: *mut u16,
+        ) -> i32;
+    }
+    let mut len: u32 = 0;
+    unsafe {
+        let err = GetCurrentPackageFullName(&mut len, std::ptr::null_mut());
+        // 15700 = APPMODEL_ERROR_NO_PACKAGE (running as standalone Win32 / unpackaged)
+        err != 15700 && len > 0
+    }
 }
 
 /// Returns true if the user has an active Lumina Pro license or developer bypass.

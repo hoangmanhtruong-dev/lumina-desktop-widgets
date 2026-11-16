@@ -166,7 +166,7 @@ impl Host {
             return Err(std::io::Error::last_os_error().to_string());
         }
         state.borrow_mut().hwnd = hwnd;
-        println!(
+        crate::safe_println!(
             "native-clock-created pid={} theme={} shared_wallpaper=true",
             std::process::id(),
             state.borrow().config.theme

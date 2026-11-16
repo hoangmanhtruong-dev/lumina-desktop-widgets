@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -20,11 +21,14 @@ def main() -> int:
         # The existing source launcher can build it on the first run.
         if already_running() or not needs_build():
             command.append("--no-build")
+        env = os.environ.copy()
+        env["LUMINA_DEV_PRO"] = "1"
         with (logs / "double-click-launcher.log").open("a", encoding="utf-8") as log:
             result = subprocess.run(
                 command, cwd=ROOT, stdin=subprocess.DEVNULL,
                 stdout=log, stderr=subprocess.STDOUT,
                 creationflags=subprocess.CREATE_NO_WINDOW,
+                env=env,
             )
         if result.returncode:
             raise RuntimeError(

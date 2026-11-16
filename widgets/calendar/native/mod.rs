@@ -236,7 +236,7 @@ impl Host {
         };
         crate::window::apply_window_mode(hwnd, floating, inspect);
         self.state.borrow_mut().paint();
-        println!(
+        crate::safe_println!(
             "native-calendar-ready pid={} shared_wallpaper=true",
             std::process::id()
         );

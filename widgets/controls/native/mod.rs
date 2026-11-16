@@ -290,7 +290,7 @@ impl Host {
         crate::window::apply_window_mode(hwnd, f, i);
         SetTimer(hwnd, 1, 200, None);
         self.state.borrow_mut().paint();
-        println!(
+        crate::safe_println!(
             "native-controls-ready pid={} runtime=rust",
             std::process::id()
         );
