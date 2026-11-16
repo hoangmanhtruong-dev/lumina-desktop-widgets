@@ -537,17 +537,26 @@ impl State {
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
+    if msg == WM_NCCREATE {
+        let cs = &*(lp as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        return 1;
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<State>;
     if ptr.is_null() {
-        if msg == WM_NCCREATE {
-            let cs = &*(lp as *const CREATESTRUCTW);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-        }
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
-    let s = &mut *ptr;
+    let Ok(mut s_guard) = (*ptr).try_borrow_mut() else {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    };
+    let s = &mut *s_guard;
 
     match msg {
+        WM_NCDESTROY => {
+            drop(s_guard);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_PAINT => {
             let mut ps = zeroed();
             BeginPaint(hwnd, &mut ps);
