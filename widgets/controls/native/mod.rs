@@ -1268,27 +1268,27 @@ impl State {
         }
     }
     fn editor_rows(&self) -> Vec<Row> {
-        let mut rows = vec![Row::section("Your controls")];
+        let mut rows = vec![Row::section(crate::locale::tr("Your controls", "Điều khiển của bạn"))];
         for (i, c) in self.config.controls.iter().enumerate() {
             rows.push(Row::choices(
                 2000 + i as u32,
                 &c.label,
                 "",
                 [
-                    ("up", "Move up"),
-                    ("down", "Move down"),
-                    ("rename", "Rename"),
-                    ("remove", "Remove"),
+                    ("up", crate::locale::tr("Move up", "Lên trên")),
+                    ("down", crate::locale::tr("Move down", "Xuống dưới")),
+                    ("rename", crate::locale::tr("Rename", "Đổi tên")),
+                    ("remove", crate::locale::tr("Remove", "Xoá")),
                 ]
                 .into_iter()
                 .map(|(k, l)| Choice::new(k, l, None))
                 .collect(),
             ));
         }
-        rows.push(Row::section("Add"));
-        rows.push(Row::button(1, "Add control…"));
+        rows.push(Row::section(crate::locale::tr("Add", "Thêm")));
+        rows.push(Row::button(1, crate::locale::tr("Add control…", "Thêm điều khiển…")));
         rows.push(Row::note(
-            "Choose any display, audio output or microphone. Volume follows the default device.",
+            crate::locale::tr("Choose a card to add. Volume follows the default output device.", "Chọn thẻ muốn thêm. Âm lượng theo thiết bị phát mặc định."),
         ));
         rows
     }
@@ -1699,7 +1699,7 @@ impl State {
                             device_index: None,
                             kind: c.kind,
                             title: title.into(),
-                            subtitle: "No devices".into(),
+                            subtitle: crate::locale::tr("No devices", "Không có thiết bị").into(),
                             on: false,
                             available: false,
                             rect: [0.; 4],
@@ -2006,7 +2006,7 @@ impl State {
                     false,
                     value
                         .map(|v| format!("{}%", v.round()))
-                        .unwrap_or_else(|| "Unavailable".into()),
+                        .unwrap_or_else(|| crate::locale::tr("Unavailable", "Không khả dụng").into()),
                     value.is_some(),
                 )
             }
@@ -2026,7 +2026,7 @@ impl State {
                 (
                     d.is_some_and(|d| d.selected),
                     d.map(|d| device_label(&d.name, list))
-                        .unwrap_or_else(|| "Choose device".into()),
+                        .unwrap_or_else(|| crate::locale::tr("Choose device", "Chọn thiết bị").into()),
                     !list.is_empty(),
                 )
             }
@@ -2038,7 +2038,7 @@ impl State {
                 };
                 (
                     muted,
-                    if muted { "Muted" } else { "On" }.into(),
+                    if muted { crate::locale::tr("Muted", "Đã tắt tiếng") } else { crate::locale::tr("On", "Bật") }.into(),
                     if c.kind.is_input() {
                         s.mic_volume.is_some()
                     } else {
@@ -2058,7 +2058,7 @@ impl State {
                 (
                     on,
                     d.map(|d| d.name.clone())
-                        .unwrap_or_else(|| "Disconnected".into()),
+                        .unwrap_or_else(|| crate::locale::tr("Disconnected", "Đã ngắt kết nối").into()),
                     d.is_some_and(|d| {
                         if c.kind == Kind::Hdr {
                             d.hdr_supported && d.enabled
@@ -3141,9 +3141,9 @@ impl State {
                 if devices.is_empty() {
                     cv.text(
                         if c.kind == Kind::Source {
-                            if self.snapshot.displays.iter().any(|d|d.id==c.target&&!d.enabled){"Use the laptop or monitor menu to switch back"}else{"Input switching not exposed by this monitor"}
+                            if self.snapshot.displays.iter().any(|d|d.id==c.target&&!d.enabled){crate::locale::tr("Use the laptop or monitor menu to switch back", "Dùng menu của laptop hoặc màn hình để chuyển lại")}else{crate::locale::tr("Input switching not exposed by this monitor", "Màn hình này không cho chuyển đầu vào")}
                         } else {
-                            "No devices connected"
+                            crate::locale::tr("No devices connected", "Không có thiết bị nào kết nối")
                         },
                         [r[0] + 12., r[1] + 28., r[2] - 12., r[3] - 4.],
                         12.,
@@ -3211,7 +3211,7 @@ impl State {
                                 0,
                             );
                             cv.text(
-                                "Main Display",
+                                crate::locale::tr("Main Display", "Màn hình chính"),
                                 [rr[0] + 8., rr[1] + 17., toggle[0] - 7., rr[3]],
                                 8.,
                                 false,
@@ -3220,7 +3220,7 @@ impl State {
                             );
                         } else {
                             cv.text(
-                                &format!("Main Display · {device}"),
+                                &format!("{} · {device}", crate::locale::tr("Main Display", "Màn hình chính")),
                                 [rr[0] + 8., rr[1], toggle[0] - 7., rr[3]],
                                 12.,
                                 true,
@@ -3658,12 +3658,12 @@ impl State {
                                     .iter()
                                     .any(|d| d.id == c.target && !d.enabled)
                                 {
-                                    "Use the laptop or monitor menu to switch back"
+                                    crate::locale::tr("Use the laptop or monitor menu to switch back", "Dùng menu của laptop hoặc màn hình để chuyển lại")
                                 } else {
-                                    "Input switching not exposed by this monitor"
+                                    crate::locale::tr("Input switching not exposed by this monitor", "Màn hình này không cho chuyển đầu vào")
                                 }
                             } else {
-                                "No devices connected"
+                                crate::locale::tr("No devices connected", "Không có thiết bị nào kết nối")
                             },
                             [18., 92., w - 18., h - 18.],
                             12.,
@@ -3906,11 +3906,11 @@ impl State {
                     0,
                 );
                 let detail = if candidate.kind.is_volume() {
-                    "Volume · tap icon to mute"
+                    crate::locale::tr("Volume · tap icon to mute", "Âm lượng · chạm biểu tượng để tắt tiếng")
                 } else if candidate.kind.is_group() {
-                    "All connected devices"
+                    crate::locale::tr("All connected devices", "Mọi thiết bị đang kết nối")
                 } else {
-                    "Display HDR toggle"
+                    crate::locale::tr("Display HDR toggle", "Bật/tắt HDR màn hình")
                 };
                 cv.text(
                     detail,
@@ -3938,7 +3938,7 @@ impl State {
         c.set_text_halo(halo);
         if self.manager {
             c.text(
-                "CONTROL LIBRARY",
+                crate::locale::tr("CONTROL LIBRARY", "THƯ VIỆN ĐIỀU KHIỂN"),
                 [24., 14., w - 70., 32.],
                 12.,
                 false,
@@ -3946,7 +3946,7 @@ impl State {
                 0,
             );
             c.text(
-                "Control manager",
+                crate::locale::tr("Control manager", "Quản lý điều khiển"),
                 [24., 35., w - 70., 70.],
                 22.,
                 true,
@@ -3957,7 +3957,7 @@ impl State {
             c.round(search, 16., ink, 18, true, false);
             c.text(
                 if self.manager_query.is_empty() {
-                    "Search controls…"
+                    crate::locale::tr("Search controls…", "Tìm điều khiển…")
                 } else {
                     &self.manager_query
                 },
@@ -3979,7 +3979,7 @@ impl State {
             let done = [w - 94., h - 50., w - 24., h - 18.];
             c.soft_shadow(done, 15., 12., 3., 2.);
             c.round(done, 15., 0xffffff, 130, false, false);
-            c.text("Done", done, 12., false, ink, 1);
+            c.text(crate::locale::tr("Done", "Xong"), done, 12., false, ink, 1);
             self.hits.push((Action::Back, done));
         }
         for (label, r) in [
@@ -4021,7 +4021,7 @@ impl State {
                         ink,
                     );
                     c.text(
-                        label,
+                        crate::locale::tr("Edit", "Sửa"),
                         [r[0] + 22., r[1], r[2] - 3., r[3]],
                         12.,
                         true,
@@ -4029,7 +4029,12 @@ impl State {
                         1,
                     );
                 } else {
-                    c.text(label, r, 12., true, ink, 1);
+                    let shown = match label {
+                        "Done" => crate::locale::tr("Done", "Xong"),
+                        "+ Add" => crate::locale::tr("+ Add", "+ Thêm"),
+                        other => other,
+                    };
+                    c.text(shown, r, 12., true, ink, 1);
                 }
             }
         }
@@ -4050,9 +4055,9 @@ impl State {
         if !self.manager && settings_ui::widget_title_visible(w, h) {
             c.text(
                 if self.manager {
-                    "Control manager"
+                    crate::locale::tr("Control manager", "Quản lý điều khiển")
                 } else {
-                    "Control Center"
+                    crate::locale::tr("Control Center", "Trung tâm điều khiển")
                 },
                 [144., 12., w - 100., 42.],
                 12.,
