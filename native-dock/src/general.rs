@@ -333,6 +333,21 @@ impl Host {
                 _ => &widget.name,
             };
             let name = tr(&widget.name, translated);
+            let description_vi = match widget.id.as_str() {
+                "launcher" => "Dock ứng dụng bằng kính.",
+                "clock" => "Giờ với nhiều mặt đồng hồ.",
+                "clock-two" => "Đồng hồ thứ hai, múi giờ khác.",
+                "calendar" => "Xem theo tháng, tuần, năm, vòng.",
+                "notes" => "Ghi chú nhanh trên bảng kính.",
+                "music" => "Trình phát nhạc và thư viện.",
+                "controls" => "Âm lượng, độ sáng, đang phát.",
+                "pomodoro" => "Hẹn giờ tập trung và bấm giờ.",
+                "weather" => "Thời tiết và dự báo 3 ngày.",
+                "sysmon" => "CPU, RAM và ổ đĩa trực tiếp.",
+                "battery" => "Pin, sạc và chế độ nguồn.",
+                _ => &widget.description,
+            };
+            let description = tr(&widget.description, description_vi);
             let label = if is_pro_widget {
                 format!("{name} ★ Pro")
             } else {
@@ -341,12 +356,12 @@ impl Host {
             let hint = if is_pro_widget {
                 format!(
                     "{} ({} · {})",
-                    widget.description,
+                    description,
                     tr("Requires Lumina Pro", "Cần Lumina Pro"),
                     crate::license::PRO_PRICE
                 )
             } else {
-                widget.description.clone()
+                description.to_owned()
             };
             rows.push(Row::Widget {
                 id: id::widget(i, WidgetControl::Visible),

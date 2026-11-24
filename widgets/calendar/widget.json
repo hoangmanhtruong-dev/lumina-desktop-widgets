@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "calendar",
   "name": "Calendar",
-  "description": "Your dates and events.",
+  "description": "Month, week, year and ring views.",
   "icon": "calendar",
   "accent": "#34d399",
   "order": 30,

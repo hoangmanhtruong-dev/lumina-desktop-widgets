@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "weather",
   "name": "Weather & Forecast",
-  "description": "Live temperature, atmospheric conditions, and 3-day desktop forecast.",
+  "description": "Live weather and 3-day forecast.",
   "icon": "cloud-sun",
   "accent": "#38bdf8",
   "order": 60,

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "battery",
   "name": "Battery & Power Hub",
-  "description": "Battery health, real-time charging status, power plan, and uptime.",
+  "description": "Battery, charging and power plan.",
   "icon": "battery-charging",
   "accent": "#10b981",
   "order": 80,

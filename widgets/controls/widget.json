@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "controls",
   "name": "Control Center",
-  "description": "Display, HDR, audio and volume controls.",
+  "description": "Volume, brightness, now playing.",
   "icon": "controls",
   "accent": "#9cc8ff",
   "order": 50,
