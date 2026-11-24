@@ -241,6 +241,16 @@ impl State {
                 })
                 .unwrap_or(0)
                 .clamp(-3, 3);
+            // A recent Next/Previous press decides the direction: SMTC history
+            // appends unknown tracks at the end, which would read as "next".
+            let hint = self
+                .skip_hint
+                .take()
+                .filter(|(_, at)| at.elapsed() < std::time::Duration::from_millis(2500));
+            let delta = match hint {
+                Some((dir, _)) if delta.signum() != dir => dir,
+                _ => delta,
+            };
             if delta != 0 {
                 let current_shift = self
                     .coverflow_anim

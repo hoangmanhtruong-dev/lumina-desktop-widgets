@@ -28,9 +28,16 @@ use windows_sys::Win32::{
 
 const TIMER_METRICS: usize = 1;
 const WALLPAPER_READY: u32 = WM_APP + 65;
+const CONTENT_WIDTH: f32 = 250.;
+const CONTENT_BOTTOM: f32 = 190.;
+const TIMER_SAVE_SETTINGS: usize = 99;
+const SETTINGS_CHANGED: u32 = WM_APP + 69;
 
 pub struct Host {
     state: Box<RefCell<State>>,
+    /// Window handle, readable while State is borrowed: the dock may ask for it
+    /// from a message that arrives during this widget's own paint/show.
+    hwnd: HWND,
 }
 
 struct State {
@@ -50,6 +57,7 @@ struct State {
     ink: u32,
     muted: u32,
     metrics: Metrics,
+    settings: Option<crate::settings_ui::Host>,
     pressed_header: Option<crate::settings_ui::HeaderAction>,
 }
 
@@ -79,7 +87,9 @@ impl Host {
         }
 
         let dpi = GetDpiForSystem() as f32 / 96.;
-        let size = config.size.map(|v| (v as f32 * dpi).round() as i32);
+        let size = std::array::from_fn::<_, 2, _>(|i| {
+            (config.size[i].max(crate::geometry::WIDGET_MIN[i]) as f32 * dpi).round() as i32
+        });
         let mut work: RECT = zeroed();
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as _, 0);
         let pos = config.position.unwrap_or([work.right - size[0] - 32, work.top + 72]);
@@ -114,6 +124,7 @@ impl Host {
             ink: 0xffffff,
             muted: 0xa0a0a0,
             metrics: Metrics::default(),
+            settings: None,
             pressed_header: None,
         }));
 
@@ -127,7 +138,7 @@ impl Host {
         let hwnd = CreateWindowExW(
             ex_style,
             class.as_ptr(),
-            wide("LuminaDock · System Monitor").as_ptr(),
+            wide("Lumina Desktop Widgets · System Monitor").as_ptr(),
             WS_POPUP,
             x,
             y,
@@ -143,7 +154,7 @@ impl Host {
             return Err(std::io::Error::last_os_error().to_string());
         }
 
-        SetWindowTextW(hwnd, wide("LuminaDock · System Monitor").as_ptr());
+        SetWindowTextW(hwnd, wide("Lumina Desktop Widgets · System Monitor").as_ptr());
         {
             let mut s = state.borrow_mut();
             s.hwnd = hwnd;
@@ -153,11 +164,12 @@ impl Host {
             }
         }
 
-        Ok(Self { state })
+        let hwnd = state.borrow().hwnd;
+        Ok(Self { state, hwnd })
     }
 
     pub unsafe fn show(&mut self) {
-        let hwnd = self.state.borrow().hwnd;
+        let hwnd = self.hwnd;
         {
             let mut s = self.state.borrow_mut();
             s.config.open = true;
@@ -179,7 +191,7 @@ impl Host {
     }
 
     pub unsafe fn hide(&mut self) {
-        let hwnd = self.state.borrow().hwnd;
+        let hwnd = self.hwnd;
         KillTimer(hwnd, TIMER_METRICS);
         ShowWindow(hwnd, SW_HIDE);
         let mut s = self.state.borrow_mut();
@@ -189,11 +201,11 @@ impl Host {
     }
 
     pub unsafe fn is_visible(&self) -> bool {
-        IsWindowVisible(self.state.borrow().hwnd) != 0
+        IsWindowVisible(self.hwnd) != 0
     }
 
     pub fn hwnd(&self) -> HWND {
-        self.state.borrow().hwnd
+        self.hwnd
     }
 
     pub unsafe fn apply_common(&mut self, opacity: Option<f32>, floating: Option<bool>) {
@@ -217,16 +229,65 @@ impl Host {
         }
     }
 
-    pub unsafe fn tick(&mut self) {
-        let mut s = self.state.borrow_mut();
-        s.metrics.sample();
-        if IsWindowVisible(s.hwnd) != 0 {
-            InvalidateRect(s.hwnd, null(), 0);
-        }
+    pub unsafe fn show_settings(&mut self) {
+        self.state.borrow_mut().open_settings();
     }
 }
 
 impl State {
+    unsafe fn open_settings(&mut self) {
+        let rows = crate::settings_ui::appearance_rows(
+            self.config.opacity,
+            &self.config.palette,
+            self.config.template,
+            crate::widget_templates::Preview::Monitor,
+            crate::locale::tr("Meters", "Đồng hồ đo"),
+        );
+        if let Some(settings) = &mut self.settings {
+            settings.set_rows(rows);
+            settings.show();
+            return;
+        }
+        match crate::settings_ui::Host::create(
+            self.hwnd,
+            crate::locale::tr("System Monitor settings", "Cài đặt Giám sát hệ thống"),
+            crate::locale::tr("Appearance", "Giao diện"),
+            self.glass.clone(),
+            rows,
+            SETTINGS_CHANGED,
+        ) {
+            Ok(mut settings) => {
+                settings.show();
+                self.settings = Some(settings);
+            }
+            Err(error) => crate::logger::error("sysmon", error),
+        }
+    }
+
+    unsafe fn apply_settings(&mut self) {
+        let Some(settings) = &mut self.settings else {
+            return;
+        };
+        let changes = settings.take_changes();
+        if changes.is_empty() {
+            return;
+        }
+        let mut backdrop_changed = false;
+        for change in changes {
+            backdrop_changed |= crate::settings_ui::apply_appearance(
+                change,
+                &mut self.config.opacity,
+                &mut self.config.palette,
+                &mut self.config.template,
+            );
+        }
+        if backdrop_changed {
+            self.key.clear();
+        }
+        SetTimer(self.hwnd, TIMER_SAVE_SETTINGS, 180, None);
+        InvalidateRect(self.hwnd, null(), 0);
+    }
+
     fn dimensions(&self) -> (f32, f32) {
         unsafe {
             let mut r = zeroed();
@@ -346,8 +407,14 @@ impl State {
 
         // Draw Content
         {
+            let scale = self.content_scale(w, h);
             let c = Canvas::new(frame.dc, self.dpi);
-            self.paint_content(&c, w, h);
+            if scale < 1. {
+                c.transform_about([0., crate::geometry::WIDGET_CONTENT_TOP], scale, 0.);
+            }
+            self.paint_content(&c, w / scale);
+        }
+        {
             crate::settings_ui::draw_widget_header(
                 frame.dc,
                 self.hwnd,
@@ -364,15 +431,49 @@ impl State {
         self.frame = Some(frame);
     }
 
-    fn paint_content(&self, c: &Canvas, w: f32, _h: f32) {
+    fn content_scale(&self, w: f32, h: f32) -> f32 {
+        self.config
+            .template
+            .scale(crate::geometry::widget_content_scale(w, h, CONTENT_WIDTH, CONTENT_BOTTOM))
+    }
+
+    fn paint_content(&self, c: &Canvas, w: f32) {
         let left = 18.;
         let right = w - 18.;
-        let mut y = 46.;
+        let mut y = crate::geometry::WIDGET_CONTENT_TOP;
 
         // Title and Status
         c.text("System Monitor", [left, y, right, y + 16.], 13., true, self.ink, 0);
         c.round([right - 8., y + 4., right, y + 12.], 4., 0x22c55e, 220, false, false);
         y += 24.;
+
+        if self.config.template == crate::settings_ui::WidgetTemplate::Dashboard {
+            let width = (right - left - 12.) / 3.;
+            let values = [
+                ("CPU", self.metrics.cpu_percent, format!("{:.0}%", self.metrics.cpu_percent), 0x06b6d4),
+                ("RAM", self.metrics.ram_percent, format!("{:.1}/{:.1} GB", self.metrics.ram_used_gb, self.metrics.ram_total_gb), 0xb082ff),
+                ("Disk C:", self.metrics.disk_percent, format!("{:.0} GB free", self.metrics.disk_free_gb), 0x10b981),
+            ];
+            for (i, (label, value, detail, color)) in values.into_iter().enumerate() {
+                let x = left + i as f32 * (width + 6.);
+                c.round([x, y, x + width, y + 90.], 10., 0x121827, 150, false, false);
+                c.text(label, [x, y + 3., x + width, y + 23.], 11., true, self.ink, 1);
+                let cx = x + width * 0.5;
+                c.round([cx - 8., y + 27., cx + 8., y + 66.], 7., 0xffffff, 35, false, false);
+                let fill = (value / 100.).clamp(0., 1.) * 39.;
+                if fill > 1. {
+                    c.round([cx - 8., y + 66. - fill, cx + 8., y + 66.], 6., color, 230, false, false);
+                }
+                c.text(&detail, [x + 1., y + 69., x + width - 1., y + 89.], 9., false, self.ink, 1);
+            }
+            let history = &self.metrics.cpu_history;
+            let points: Vec<_> = history.iter().enumerate().map(|(i, value)| (
+                left + (right - left) * i as f32 / history.len().saturating_sub(1).max(1) as f32,
+                y + 116. - value.clamp(0., 100.) * 0.18,
+            )).collect();
+            c.line(&points, 0x06b6d4, 220, 1.5);
+            return;
+        }
 
         // 1. CPU Section
         let cpu_card = [left, y, right, y + 36.];
@@ -482,11 +583,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_ERASEBKGND => 1,
-        WM_TIMER if wp == TIMER_METRICS => {
+        WM_TIMER if wp == TIMER_SAVE_SETTINGS => {
+            KillTimer(hwnd, TIMER_SAVE_SETTINGS);
+            s.save();
+            0
+        }
+        SETTINGS_CHANGED => {
+            s.apply_settings();
+            0
+        }
+        WM_TIMER if wp == TIMER_METRICS && IsWindowVisible(hwnd) != 0 => {
             s.metrics.sample();
-            if IsWindowVisible(hwnd) != 0 {
-                InvalidateRect(hwnd, null(), 0);
-            }
+            InvalidateRect(hwnd, null(), 0);
             0
         }
         m if m == WALLPAPER_READY => {
@@ -543,36 +651,58 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let x = ((lp as i32) & 0xffff) as f32 / s.dpi;
                 let y = (((lp as i32) >> 16) & 0xffff) as f32 / s.dpi;
                 if s.hit_header(x, y) == Some(action) {
-                    if action == crate::settings_ui::HeaderAction::Hide {
-                        ShowWindow(hwnd, SW_HIDE);
-                        s.config.open = false;
-                        s.save();
+                    match action {
+                        crate::settings_ui::HeaderAction::Settings => s.open_settings(),
+                        crate::settings_ui::HeaderAction::Hide => {
+                            KillTimer(hwnd, TIMER_METRICS);
+                            ShowWindow(hwnd, SW_HIDE);
+                            s.config.open = false;
+                            s.shadow = None;
+                            s.save();
+                        }
                     }
                 }
             }
+            0
+        }
+        WM_GETMINMAXINFO => {
+            let limits = &mut *(lp as *mut MINMAXINFO);
+            limits.ptMinTrackSize = POINT {
+                x: (crate::geometry::WIDGET_MIN[0] as f32 * s.dpi).ceil() as i32,
+                y: (crate::geometry::WIDGET_MIN[1] as f32 * s.dpi).ceil() as i32,
+            };
+            0
+        }
+        WM_SIZE => {
+            InvalidateRect(hwnd, null(), 0);
             0
         }
         WM_ENTERSIZEMOVE => {
             crate::widget_interaction::enter_size_move(&mut s.moving);
             0
         }
-        WM_EXITSIZEMOVE => {
-            crate::widget_interaction::exit_size_move(hwnd, &mut s.moving, &mut s.resizing);
+        WM_EXITSIZEMOVE | crate::layouts::SAVE_POSITION => {
+            if msg == WM_EXITSIZEMOVE {
+                crate::widget_interaction::exit_size_move(hwnd, &mut s.moving, &mut s.resizing);
+            }
             let mut r = zeroed();
             GetWindowRect(hwnd, &mut r);
             s.config.position = Some([r.left, r.top]);
+            let (w, h) = s.dimensions();
+            s.config.size = [w.round() as i32, h.round() as i32];
             s.save();
             s.key.clear();
             InvalidateRect(hwnd, null(), 0);
             0
         }
-        WM_WINDOWPOSCHANGING | WM_WINDOWPOSCHANGED => {
+        WM_WINDOWPOSCHANGED => {
             crate::widget_interaction::on_window_pos_changed(
                 &*(lp as *const WINDOWPOS),
                 s.resizing,
                 &mut s.shadow,
                 GetDpiForWindow(hwnd) as f32 / 96.,
             );
+            drop(s_guard);
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_DPICHANGED => {
@@ -581,6 +711,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             InvalidateRect(hwnd, null(), 0);
             0
         }
-        _ => DefWindowProcW(hwnd, msg, wp, lp),
+        _ => {
+            // Default caption handling runs a nested move/resize message loop.
+            drop(s_guard);
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
     }
 }

@@ -38,10 +38,14 @@ const ANIMATION: usize = 72;
 const WALLPAPER_READY: u32 = WM_APP + 61;
 pub struct Host {
     state: Box<RefCell<State>>,
+    /// Window handle, readable while State is borrowed: the dock may ask for it
+    /// from a message that arrives during this widget's own paint/show.
+    hwnd: HWND,
 }
 struct State {
     hwnd: HWND,
     root: PathBuf,
+    secondary: bool,
     config: Config,
     zone: Option<DYNAMIC_TIME_ZONE_INFORMATION>,
     glass: Rc<RefCell<Glass>>,
@@ -70,6 +74,11 @@ pub fn should_open(root: &Path) -> bool {
     root.join("config/native-clock.json").exists()
         && Config::load(root).map(|c| c.open).unwrap_or(false)
 }
+pub(crate) fn secondary_should_open(root: &Path) -> bool {
+    root.join("config/native-clock-two.json").is_file()
+        && Config::load_instance(root, true).is_ok_and(|config| config.open)
+}
+
 impl Host {
     pub unsafe fn create(
         root: &Path,
@@ -77,7 +86,17 @@ impl Host {
         inspect: bool,
         smoke: bool,
     ) -> Result<Self, String> {
-        let mut config = Config::load(root)?;
+        Self::create_instance(root, glass, inspect, smoke, false)
+    }
+
+    pub(crate) unsafe fn create_instance(
+        root: &Path,
+        glass: Rc<RefCell<Glass>>,
+        inspect: bool,
+        smoke: bool,
+        secondary: bool,
+    ) -> Result<Self, String> {
+        let mut config = Config::load_instance(root, secondary)?;
         config.time_zone = "local".into();
         let zone = zone(&config.time_zone)?;
         let location_label = model::location_label(&config.time_zone);
@@ -97,7 +116,13 @@ impl Host {
         let size = config.size.map(|v| (v as f32 * dpi).round() as i32);
         let mut work: RECT = zeroed();
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as _, 0);
-        let pos = config.position.unwrap_or([work.left + 72, work.top + 72]);
+        let pos = config.position.unwrap_or_else(|| {
+            if secondary {
+                [work.right - size[0] - 40, work.top + 72]
+            } else {
+                [work.left + 72, work.top + 72]
+            }
+        });
         let bounds = RECT {
             left: pos[0],
             top: pos[1],
@@ -119,6 +144,7 @@ impl Host {
         let mut state = Box::new(RefCell::new(State {
             hwnd: null_mut(),
             root: root.into(),
+            secondary,
             config,
             zone,
             glass,
@@ -151,7 +177,7 @@ impl Host {
                     WS_EX_TOOLWINDOW
                 },
             class.as_ptr(),
-            wide("Lumen · Native Clock").as_ptr(),
+            wide(if secondary { "Lumina Desktop Widgets · Clock 2" } else { "Lumina Desktop Widgets · Clock" }).as_ptr(),
             WS_POPUP,
             x,
             y,
@@ -171,10 +197,11 @@ impl Host {
             std::process::id(),
             state.borrow().config.theme
         );
-        Ok(Self { state })
+        let hwnd = state.borrow().hwnd;
+        Ok(Self { state, hwnd })
     }
     pub fn hwnd(&self) -> HWND {
-        self.state.borrow().hwnd
+        self.hwnd
     }
     pub unsafe fn is_visible(&self) -> bool {
         IsWindowVisible(self.hwnd()) != 0
@@ -282,7 +309,7 @@ impl State {
     }
     unsafe fn save(&mut self) {
         if !self.smoke {
-            if let Err(e) = self.config.save(&self.root) {
+            if let Err(e) = self.config.save_instance(&self.root, self.secondary) {
                 eprintln!("native-clock-save: {e}");
                 self.error = e;
             }
@@ -400,9 +427,16 @@ impl State {
     unsafe fn paint_content_at(&mut self, dc: HDC, w: f32, h: f32, now: &SYSTEMTIME) {
         if self.config.theme != "sunset" {
             self.afterglow_content = None;
+            let fallback;
+            let config = if crate::store_pro::face_available(&self.config.theme) {
+                &self.config
+            } else {
+                fallback = Config { theme: "lumen".into(), ..self.config.clone() };
+                &fallback
+            };
             face::draw(
                 &Canvas::new(dc, self.dpi),
-                &self.config,
+                config,
                 &now,
                 w,
                 h,
@@ -798,6 +832,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             drop(s);
             DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        crate::layouts::SAVE_POSITION => {
+            s.save_bounds();
+            0
         }
         WM_EXITSIZEMOVE => {
             let s = &mut *s;

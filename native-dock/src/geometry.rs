@@ -120,6 +120,16 @@ pub fn edge(x: i32, y: i32, w: i32, h: i32, inset: i32, grip: i32) -> u32 {
 }
 /// Match the Dock's diagonal corner grip, including the visible rounded arc.
 /// A narrow rectangular edge alone misses the middle of a 34-DIP corner.
+pub const WIDGET_CONTENT_TOP: f32 = 46.;
+pub const WIDGET_MIN: [i32; 2] = [180, 150];
+
+/// Fit the content below the native header while keeping its proportions.
+pub fn widget_content_scale(w: f32, h: f32, content_width: f32, content_bottom: f32) -> f32 {
+    (w / content_width)
+        .min((h - WIDGET_CONTENT_TOP - 8.) / (content_bottom - WIDGET_CONTENT_TOP))
+        .clamp(0.05, 1.)
+}
+
 pub fn widget_edge(x: f32, y: f32, w: f32, h: f32) -> u32 {
     edge(
         x.floor() as i32,
@@ -159,6 +169,17 @@ pub fn columns(width: i32, requested: usize, icon: i32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_widget_content_fits_below_header() {
+        for (width, bottom) in [(245., 192.), (255., 190.), (250., 190.), (255., 132.)] {
+            for (w, h) in [(180., 150.), (420., 150.), (180., 240.), (320., 240.)] {
+                let scale = widget_content_scale(w, h, width, bottom);
+                assert!(width * scale <= w + 0.01);
+                assert!(WIDGET_CONTENT_TOP + (bottom - WIDGET_CONTENT_TOP) * scale <= h - 7.99);
+            }
+        }
+    }
     #[test]
     fn rounded_widget_arcs_resize_diagonally_without_claiming_content() {
         for dpi in [1.0_f32, 1.25, 1.5, 1.75, 2.] {

@@ -946,6 +946,8 @@ pub struct Canvas {
     transform: Cell<[f32; 4]>,
     owned: bool,
     state: u32,
+    /// Opacity of the 1 px drop shadow under light text (0 = off).
+    halo: Cell<u8>,
 }
 impl Drop for Canvas {
     fn drop(&mut self) {
@@ -1132,6 +1134,7 @@ impl Canvas {
                 opaque: false,
             }),
             transform: Cell::new([0., 0., 1., 0.]),
+            halo: Cell::new(0),
         })
     }
     pub fn render_sprite(
@@ -1807,7 +1810,13 @@ impl Canvas {
             state,
             target,
             transform: Cell::new([0., 0., 1., 0.]),
+            halo: Cell::new(0),
         }
+    }
+    /// Draws a soft 1 px dark shadow under light text from now on (0 turns it
+    /// off). Keeps white labels legible over bright patches of a wallpaper.
+    pub fn set_text_halo(&self, opacity: u8) {
+        self.halo.set(opacity);
     }
     unsafe fn path(&self, r: [f32; 4], radius: f32) -> Ptr {
         let mut p = null_mut();
@@ -1854,6 +1863,45 @@ impl Canvas {
             }
             GdipDeletePath(p);
         }
+    }
+    /// Rounded-rect outline of `width` DIPs, centred on the edge of `r`.
+    pub fn stroke(&self, r: [f32; 4], radius: f32, color: u32, alpha: u8, width: f32) {
+        unsafe {
+            let p = self.path(r, radius);
+            let pen = self.pen(color, alpha, width);
+            GdipDrawPath(self.g, pen, p);
+            GdipDeletePen(pen);
+            GdipDeletePath(p);
+        }
+    }
+    /// Text that wraps onto as many lines as fit in `r` (top-aligned), with an
+    /// ellipsis on the last visible line.
+    pub fn text_wrap(&self, text: &str, r: [f32; 4], size: f32, weight: u16, color: u32) {
+        unsafe {
+            GdipSetTextRenderingHint(self.g, 3);
+            let font = font_at(size * self.scale, weight);
+            let mut format = null_mut();
+            GdipCreateStringFormat(0, 0, &mut format);
+            GdipSetStringFormatAlign(format, 0);
+            GdipSetStringFormatLineAlign(format, 0);
+            GdipSetStringFormatTrimming(format, 3);
+            let mut brush = null_mut();
+            GdipCreateSolidFill(argb(color, 255), &mut brush);
+            let rect = Rect {
+                x: r[0] * self.scale,
+                y: r[1] * self.scale,
+                w: (r[2] - r[0]) * self.scale,
+                h: (r[3] - r[1]) * self.scale,
+            };
+            let text = wide(text);
+            GdipDrawString(self.g, text.as_ptr(), text.len() as i32 - 1, font, &rect, format, brush);
+            GdipDeleteBrush(brush);
+            GdipDeleteStringFormat(format);
+        }
+    }
+    /// Text with an explicit weight (400 regular, 600 semibold, 700 bold).
+    pub fn text_weighted(&self, text: &str, r: [f32; 4], size: f32, weight: u16, color: u32, align: i32) {
+        self.text_weight(text, r, size, weight, color, align, 255);
     }
     unsafe fn pen(&self, color: u32, alpha: u8, width: f32) -> Ptr {
         let mut p = null_mut();
@@ -2222,8 +2270,6 @@ impl Canvas {
             GdipSetStringFormatAlign(format, align);
             GdipSetStringFormatLineAlign(format, 1);
             GdipSetStringFormatTrimming(format, 3);
-            let mut brush = null_mut();
-            GdipCreateSolidFill(argb(color, opacity), &mut brush);
             let r = Rect {
                 x: r[0] * self.scale,
                 y: r[1] * self.scale,
@@ -2231,6 +2277,17 @@ impl Canvas {
                 h: (r[3] - r[1]) * self.scale,
             };
             let text = wide(text);
+            let halo = self.halo.get();
+            let light = (color & 255) + ((color >> 8) & 255) + ((color >> 16) & 255) > 3 * 160;
+            if halo > 0 && light {
+                let mut shade = null_mut();
+                GdipCreateSolidFill(argb(0, (halo as u32 * opacity as u32 / 255) as u8), &mut shade);
+                let below = Rect { y: r.y + self.scale, ..r };
+                GdipDrawString(self.g, text.as_ptr(), text.len() as i32 - 1, font, &below, format, shade);
+                GdipDeleteBrush(shade);
+            }
+            let mut brush = null_mut();
+            GdipCreateSolidFill(argb(color, opacity), &mut brush);
             GdipDrawString(
                 self.g,
                 text.as_ptr(),
@@ -2685,6 +2742,22 @@ mod tests {
             previous = alpha;
         }
         assert!(previous > 0);
+    }
+    #[test]
+    fn text_halo_shades_under_light_text_only() {
+        let _runtime = Runtime::start().unwrap();
+        // Total "darkness" drawn: alpha of black pixels on a transparent image.
+        let draw = |halo: u8, color: u32| {
+            let target = Image::from_rgba(80, 30, vec![0; 80 * 30 * 4]).unwrap();
+            unsafe {
+                let canvas = Canvas::on_image(&target, 1.).unwrap();
+                canvas.set_text_halo(halo);
+                canvas.text("Volume", [0., 0., 80., 30.], 14., true, color, 0);
+            }
+            target._pixels.as_ref().unwrap().chunks_exact(4).filter(|p| p[3] > 0 && p[0] < 40 && p[1] < 40 && p[2] < 40).count()
+        };
+        assert!(draw(80, 0xffffff) > draw(0, 0xffffff), "white text gains a dark shadow");
+        assert_eq!(draw(80, 0x202020), draw(0, 0x202020), "dark text is unchanged");
     }
     #[test]
     fn transparent_icons_produce_transparent_shadows() {

@@ -7,14 +7,14 @@
   IgnorableNamespaces="uap rescap desktop">
 
   <Identity
-    Name="LuminaDock"
-    Publisher="CN=LuminaDock, O=LuminaDock, C=US"
-    Version="0.1.6.0"
+    Name="MTDStudio.LuminaDesktopWidgets"
+    Publisher="CN=F6CFEAEE-C755-4C7E-BDC5-FD89DA169656"
+    Version="0.2.2.0"
     ProcessorArchitecture="x64" />
 
   <Properties>
-    <DisplayName>LuminaDock</DisplayName>
-    <PublisherDisplayName>Lumina</PublisherDisplayName>
+    <DisplayName>Lumina Desktop Widgets</DisplayName>
+    <PublisherDisplayName>MTD Studio</PublisherDisplayName>
     <Logo>assets\StoreLogo.png</Logo>
     <Description>Modern translucent glass desktop widgets and dock for Windows.</Description>
   </Properties>
@@ -23,8 +23,14 @@
     <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0" />
   </Dependencies>
 
+  <Resources>
+    <Resource Language="en-US" />
+    <Resource Language="vi-VN" />
+  </Resources>
+
   <Capabilities>
     <rescap:Capability Name="runFullTrust" />
+    <DeviceCapability Name="location" />
   </Capabilities>
 
   <Applications>
@@ -32,12 +38,12 @@
       Executable="lumen.exe"
       EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
-        DisplayName="LuminaDock"
+        DisplayName="Lumina Desktop Widgets"
         Description="Modern translucent glass desktop widgets and dock for Windows"
         BackgroundColor="transparent"
         Square150x150Logo="assets\Square150x150Logo.png"
         Square44x44Logo="assets\Square44x44Logo.png">
-        <uap:DefaultTile Wide310x150Logo="assets\Wide310x150Logo.png" ShortName="LuminaDock">
+        <uap:DefaultTile Wide310x150Logo="assets\Wide310x150Logo.png" ShortName="Lumina Desktop Widgets">
           <uap:ShowNameOnTiles>
             <uap:ShowOn Tile="square150x150Logo" />
             <uap:ShowOn Tile="wide310x150Logo" />

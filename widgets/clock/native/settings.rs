@@ -26,7 +26,7 @@ impl State {
     fn palette_choices(&self) -> Vec<Choice> {
         let mut choices = vec![Choice::new(
             "theme",
-            "Theme material",
+            crate::locale::tr("Theme material", "Chất liệu theo mẫu"),
             Some(face::color(&self.config.theme)),
         )];
         choices.extend(crate::settings_ui::palette_choices());
@@ -40,59 +40,69 @@ impl State {
     pub(super) fn settings_rows(&self) -> Vec<Row> {
         let c = &self.config;
         let mut rows = vec![
-            Row::section("Background"),
-            Row::slider(TINT, "Glass tint", c.tint, 0., 100., "%"),
-            Row::slider(STRENGTH, "Frost strength", c.frost_strength, 0., 100., "%"),
-            Row::slider(OPACITY, "Background opacity", c.opacity, 0., 100., "%"),
+            Row::section(crate::locale::tr("Appearance", "Giao diện")),
+            Row::slider(OPACITY, crate::locale::tr("Opacity", "Độ đậm nền"), c.opacity, 0., 100., "%"),
             Row::choices(
                 PALETTE,
-                "Surface palette",
+                crate::locale::tr("Palette", "Bảng màu"),
                 &c.palette,
                 self.palette_choices(),
             ),
-            Row::section("Clock face"),
-            Row::choices(
+            // The palette is laid over the frost at Glass tint strength, so the
+            // two sit together.
+            Row::slider(TINT, crate::locale::tr("Glass tint", "Sắc kính"), c.tint, 0., 100., "%"),
+            Row::slider(STRENGTH, crate::locale::tr("Frost strength", "Độ mờ kính"), c.frost_strength, 0., 100., "%"),
+            Row::templates(
                 THEME,
-                "Theme",
+                crate::locale::tr("Clock template", "Mẫu đồng hồ"),
                 &c.theme,
                 THEMES
                     .iter()
-                    .map(|(key, name)| Choice::new(*key, *name, Some(face::color(key))))
+                    .filter(|(key, _)| crate::store_pro::face_available(key))
+                    .map(|(key, name)| {
+                        let label = if crate::store_pro::pro_face(key) {
+                            format!("{name} · Pro")
+                        } else {
+                            (*name).to_owned()
+                        };
+                        Choice::new(*key, label, Some(face::color(key)))
+                    })
                     .collect(),
+                crate::widget_templates::Preview::Clock,
             ),
             Row::toggle(
                 HOUR12,
-                "12-hour time",
-                "Show AM or PM alongside the time",
+                crate::locale::tr("12-hour time", "Định dạng 12 giờ"),
+                crate::locale::tr("Show AM or PM alongside the time", "Hiện SA/CH bên cạnh giờ"),
                 c.hour12,
             ),
             Row::toggle(
                 SECONDS,
-                "Show seconds",
-                "Update seconds and the companion dial",
+                crate::locale::tr("Show seconds", "Hiện giây"),
+                crate::locale::tr("Update seconds and the companion dial", "Cập nhật giây và mặt số phụ"),
                 c.show_seconds,
             ),
-            Row::section("Window"),
+            Row::section(crate::locale::tr("Window", "Cửa sổ")),
         ];
         if c.theme == "sunset" {
             let at = rows.len() - 2;
             rows.splice(
                 at..at,
                 [
-                    Row::section("Afterglow motion"),
+                    Row::section(crate::locale::tr("Afterglow motion", "Chuyển động Afterglow")),
                     Row::toggle(
                         MOTION,
-                        "Dynamic animation",
-                        "Gentle sun rays, stars and a sun-to-moon transition",
+                        crate::locale::tr("Dynamic animation", "Hoạt ảnh động"),
+                        crate::locale::tr("Gentle sun rays, stars and a sun-to-moon transition", "Tia nắng nhẹ, sao và chuyển cảnh mặt trời sang mặt trăng"),
                         c.dynamic_animation,
                     ),
                     Row::choices(
                         ANIMATION_MODE,
-                        "Sun and moon",
+                        crate::locale::tr("Sun and moon", "Mặt trời và mặt trăng"),
                         &c.animation_mode,
                         vec![
-                            Choice::new("clock", "Follow clock time", None),
-                            Choice::new("loop", "Decorative loop", None),
+                            Choice::new("clock", crate::locale::tr("Follow clock time", "Theo giờ thực"), None),
+                            Choice::new("loop", crate::locale::tr("Decorative loop", "Vòng lặp trang trí"), None),
                         ],
                     ),
                 ],
@@ -104,8 +114,8 @@ impl State {
         if self.settings.is_none() {
             match crate::settings_ui::Host::create(
                 self.hwnd,
-                "Clock settings",
-                "Changes here apply only to Clock.",
+                if self.secondary { crate::locale::tr("Clock 2 settings", "Cài đặt Đồng hồ 2") } else { crate::locale::tr("Clock settings", "Cài đặt Đồng hồ") },
+                crate::locale::tr("Changes here apply only to Clock.", "Thay đổi ở đây chỉ áp dụng cho Đồng hồ."),
                 self.glass.clone(),
                 self.settings_rows(),
                 SETTINGS_CHANGED,
@@ -194,7 +204,7 @@ impl State {
                 };
                 *slot = v.clamp(0., if id == BLUR { 80. } else { 100. });
             }
-            (THEME, Value::Choice(v)) if THEMES.iter().any(|t| t.0 == v) => self.config.theme = v,
+            (THEME, Value::Choice(v)) if crate::store_pro::face_available(&v) && THEMES.iter().any(|t| t.0 == v) => self.config.theme = v,
             (ZONE, Value::Choice(v)) => match zone(&v) {
                 Ok(z) => {
                     self.location_label = model::location_label(&v);

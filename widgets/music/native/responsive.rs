@@ -49,6 +49,27 @@ impl State {
                 }
             }
         }
+        let wave = !self.smoke
+            && !crate::motion::low_power()
+            && client_area_animations_enabled()
+            && !self.moving
+            && IsWindowVisible(self.hwnd) != 0
+            && self.config.design == "coverflow"
+            && (self.playback.playing || !self.wave.quiet());
+        if wave != self.wave_active {
+            self.wave_active = wave;
+            if wave {
+                self.meter.get_or_insert_with(wave::Meter::start).set_active(self.playback.playing);
+                SetTimer(self.hwnd, wave::TIMER, wave::TICK_MS, None);
+            } else {
+                KillTimer(self.hwnd, wave::TIMER);
+                if let Some(m) = &self.meter {
+                    m.set_active(false);
+                }
+            }
+        } else if let Some(m) = &self.meter {
+            m.set_active(wave && self.playback.playing);
+        }
         if self.coverflow_anim.is_some_and(|a| !a.finished())
             && self.config.design == "coverflow"
             && IsWindowVisible(self.hwnd) != 0
@@ -57,6 +78,21 @@ impl State {
                 self.anim_clock = Some(crate::motion::FrameClock::start());
             }
             SetTimer(self.hwnd, 94, crate::motion::frame_interval_ms(), None);
+        }
+    }
+    /// One wave step: the live level while playing, falling to flat when paused.
+    pub(super) unsafe fn tick_wave(&mut self) {
+        let level = match &self.meter {
+            Some(m) if self.playback.playing => m.level(),
+            _ => 0.,
+        };
+        self.wave.push(level);
+        if !self.playback.playing && self.wave.quiet() {
+            self.sync_spin_timer();
+        }
+        // No strip on screen (too little room): nothing to redraw.
+        if self.wave_band.is_some() && !self.present_wave() && !self.frame_queued {
+            InvalidateRect(self.hwnd, null(), 0);
         }
     }
     pub(super) unsafe fn responsive_content(&mut self, dc: HDC, w: f32, h: f32) {

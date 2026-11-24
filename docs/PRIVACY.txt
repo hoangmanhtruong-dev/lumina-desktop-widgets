@@ -1,0 +1,69 @@
+Lumina Desktop Widgets — Microsoft Store edition privacy notice
+Publisher: MTD Studio
+Last updated: 2026-11-24
+
+What the app uses
+
+• The app stores preferences, widget positions, pinned shortcuts, Pomodoro
+  history and notes on the device in the app's Windows package LocalState.
+• The dock reads Windows app metadata and icons to provide app search. Desktop
+  shortcut synchronization can be enabled in App Dock settings.
+• Music reads the active Windows media session. It uses track and artist names,
+  playback state and artwork to display and control that session. Artwork may
+  be cached locally in LocalState/config/native-music-player/art. The Store
+  edition does not sign into a music account or run the optional browser adapter.
+• Control Center and status widgets read relevant device and system information
+  such as volume, connected displays, battery and resource usage. Commands such
+  as changing volume are initiated through the widget.
+• Weather requests Windows location only when you choose “Use my location.”
+  It checks whether the position is supported on the device. For supported
+  locations it rounds coordinates to two decimal places before sending them to
+  MET Norway, which also receives the IP address used for the request. Device
+  coordinates are kept in memory for the current app session. The app saves
+  only your city selection if you choose a city manually. See MET Norway's
+  terms and privacy information at https://docs.api.met.no/doc/TermsOfService.
+• To show a place name for “Use my location” (for example a ward and city),
+  Weather sends the same rounded coordinates to the OpenStreetMap Foundation's
+  Nominatim service once per location change, which also receives the IP
+  address used for the request. The returned name is kept in memory for the
+  current app session. If you set your own location name in Weather settings,
+  that name is saved locally and no lookup is made. Place data © OpenStreetMap
+  contributors (ODbL). See https://osmfoundation.org/wiki/Privacy_Policy.
+• Diagnostic logs are stored locally under LocalState/logs. They may contain
+  device-specific error messages or local file paths. Review them before sharing
+  them in a public issue or support message.
+
+Network and sharing
+
+Starting with version 0.1.8, Microsoft Store handles optional Lumina Pro
+purchases. The app asks Windows for the add-on price and entitlement status.
+Microsoft processes the transaction and payment information under its own
+terms. The app uses the entitlement result to unlock extra clock faces and
+personal desktop layouts. Layouts are stored locally. The app does not
+collect payment details.
+
+The Store edition does not send diagnostic logs, notes or listening activity to
+MTD Studio and does not use an analytics service. Microsoft Store manages app
+distribution and updates under Microsoft's applicable terms. When you choose
+to open another application, provider or website, it handles your information
+under its own policies. This notice covers the Store edition. The separately
+distributed source and portable builds may include the optional YouTube Music
+browser integration and a GitHub update check.
+
+Your controls
+
+Manage or hide widgets in Widget Manager and turn desktop shortcut
+synchronization off in App Dock settings. Delete individual notes in Sticky
+Notes. In Weather settings, select a city or “No city selected” to stop using
+device coordinates, or open Windows location settings to change permissions.
+Use “Rename location…” to type your own place name instead of the automatic
+OpenStreetMap lookup.
+You can inspect or remove local logs and cached artwork after quitting
+the app. Resetting the app through Windows Settings clears its local data,
+including notes and layout. Back up anything you want to keep before resetting.
+
+Contact
+
+For privacy or support questions, use the project's issue tracker:
+https://github.com/mtruongforwork/lumina-desktop-widgets-support
+Avoid posting personal information in a public issue.

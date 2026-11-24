@@ -4,28 +4,29 @@ use crate::settings_ui::{Change, Choice, Row, Value};
 pub const MESSAGE: u32 = WM_APP + 104;
 pub fn rows(b: &model::Board) -> Vec<Row> {
     vec![
-        Row::section("Background"),
-        Row::slider(2, "Glass tint", b.tint, 0., 100., "%"),
-        Row::slider(3, "Frost strength", b.frost_strength, 0., 100., "%"),
-        Row::slider(5, "Background opacity", b.opacity, 0., 100., "%"),
+        Row::section(crate::locale::tr("Background", "Nền")),
+        Row::slider(2, crate::locale::tr("Glass tint", "Sắc kính"), b.tint, 0., 100., "%"),
+        Row::slider(3, crate::locale::tr("Frost strength", "Độ mờ kính"), b.frost_strength, 0., 100., "%"),
+        Row::slider(5, crate::locale::tr("Background opacity", "Độ đậm nền"), b.opacity, 0., 100., "%"),
         Row::choices(
             6,
-            "Surface palette",
+            crate::locale::tr("Surface palette", "Bảng màu bề mặt"),
             &b.palette,
             crate::settings_ui::palette_choices(),
         ),
-        Row::section("Layout"),
-        Row::choices(
+        Row::section(crate::locale::tr("Layout", "Bố cục")),
+        Row::templates(
             7,
-            "Design",
+            crate::locale::tr("Design", "Thiết kế"),
             &b.design,
             vec![
-                Choice::new("lumen", "Pinboard", Some(0x554336)),
-                Choice::new("notebook", "Notebook", Some(0xcfe2eb)),
-                Choice::new("index", "Index", Some(0x2a290f)),
-                Choice::new("honey", "Honey", Some(0x52cafa)),
+                Choice::new("lumen", crate::locale::tr("Pinboard", "Bảng ghim"), Some(0x554336)),
+                Choice::new("notebook", crate::locale::tr("Notebook", "Sổ tay"), Some(0xcfe2eb)),
+                Choice::new("index", crate::locale::tr("Index", "Thẻ chỉ mục"), Some(0x2a290f)),
+                Choice::new("honey", crate::locale::tr("Honey", "Mật ong"), Some(0x52cafa)),
             ],
-        ),
+                crate::widget_templates::Preview::Notes,
+            ),
     ]
 }
 pub fn apply(b: &mut model::Board, change: Change) -> bool {
@@ -101,8 +102,8 @@ impl State {
         if self.settings.is_none() {
             match crate::settings_ui::Host::create(
                 self.hwnd,
-                "Notes settings",
-                "Changes here apply only to Sticky Notes.",
+                crate::locale::tr("Notes settings", "Cài đặt Ghi chú"),
+                crate::locale::tr("Changes here apply only to Sticky Notes.", "Thay đổi ở đây chỉ áp dụng cho Ghi chú dán."),
                 self.source_glass(),
                 rows(&self.board),
                 MESSAGE,

@@ -1273,6 +1273,150 @@
       "notices": [
         "assets/lucide-toolbar-vendored/LICENSE-lucide.txt"
       ]
+    },
+    {
+      "ecosystem": "rust",
+      "name": "syn",
+      "version": "2.0.119",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/dtolnay/syn",
+      "scope": "Cargo resolved graph (runtime/build/target-specific)",
+      "notices": [
+        "rust/syn-2.0.119/LICENSE-APACHE",
+        "rust/syn-2.0.119/LICENSE-MIT"
+      ]
+    },
+    {
+      "ecosystem": "rust",
+      "name": "windows",
+      "version": "0.62.2",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/microsoft/windows-rs",
+      "scope": "Cargo resolved graph (runtime/build/target-specific)",
+      "notices": [
+        "rust/windows-0.62.2/license-apache-2.0",
+        "rust/windows-0.62.2/license-mit"
+      ]
+    },
+    {
+      "ecosystem": "rust",
+      "name": "windows-collections",
+      "version": "0.3.2",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/microsoft/windows-rs",
+      "scope": "Cargo resolved graph (runtime/build/target-specific)",
+      "notices": [
+        "rust/windows-collections-0.3.2/license-apache-2.0",
+        "rust/windows-collections-0.3.2/license-mit"
+      ]
+    },
+    {
+      "ecosystem": "rust",
+      "name": "windows-core",
+      "version": "0.62.2",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/microsoft/windows-rs",
+      "scope": "Cargo resolved graph (runtime/build/target-specific)",
+      "notices": [
+        "rust/windows-core-0.62.2/license-apache-2.0",
+        "rust/windows-core-0.62.2/license-mit"
+      ]
+    },
+    {
+      "ecosystem": "rust",
+      "name": "windows-future",
+      "version": "0.3.2",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/microsoft/windows-rs",
+      "scope": "Cargo resolved graph (runtime/build/target-specific)",
+      "notices": [
+        "rust/windows-future-0.3.2/license-apache-2.0",
+        "rust/windows-future-0.3.2/license-mit"
+      ]
+    },
+    {
+      "ecosystem": "rust",
+      "name": "windows-implement",
+      "version": "0.60.2",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/microsoft/windows-rs",
+      "scope": "Cargo resolved graph (runtime/build/target-specific)",
+      "notices": [
+        "rust/windows-implement-0.60.2/license-apache-2.0",
+        "rust/windows-implement-0.60.2/license-mit"
+      ]
+    },
+    {
+      "ecosystem": "rust",
+      "name": "windows-interface",
+      "version": "0.59.3",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/microsoft/windows-rs",
+      "scope": "Cargo resolved graph (runtime/build/target-specific)",
+      "notices": [
+        "rust/windows-interface-0.59.3/license-apache-2.0",
+        "rust/windows-interface-0.59.3/license-mit"
+      ]
+    },
+    {
+      "ecosystem": "rust",
+      "name": "windows-link",
+      "version": "0.2.1",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/microsoft/windows-rs",
+      "scope": "Cargo resolved graph (runtime/build/target-specific)",
+      "notices": [
+        "rust/windows-link-0.2.1/license-apache-2.0",
+        "rust/windows-link-0.2.1/license-mit"
+      ]
+    },
+    {
+      "ecosystem": "rust",
+      "name": "windows-numerics",
+      "version": "0.3.1",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/microsoft/windows-rs",
+      "scope": "Cargo resolved graph (runtime/build/target-specific)",
+      "notices": [
+        "rust/windows-numerics-0.3.1/license-apache-2.0",
+        "rust/windows-numerics-0.3.1/license-mit"
+      ]
+    },
+    {
+      "ecosystem": "rust",
+      "name": "windows-result",
+      "version": "0.4.1",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/microsoft/windows-rs",
+      "scope": "Cargo resolved graph (runtime/build/target-specific)",
+      "notices": [
+        "rust/windows-result-0.4.1/license-apache-2.0",
+        "rust/windows-result-0.4.1/license-mit"
+      ]
+    },
+    {
+      "ecosystem": "rust",
+      "name": "windows-strings",
+      "version": "0.5.1",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/microsoft/windows-rs",
+      "scope": "Cargo resolved graph (runtime/build/target-specific)",
+      "notices": [
+        "rust/windows-strings-0.5.1/license-apache-2.0",
+        "rust/windows-strings-0.5.1/license-mit"
+      ]
+    },
+    {
+      "ecosystem": "rust",
+      "name": "windows-threading",
+      "version": "0.2.1",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/microsoft/windows-rs",
+      "scope": "Cargo resolved graph (runtime/build/target-specific)",
+      "notices": [
+        "rust/windows-threading-0.2.1/license-apache-2.0",
+        "rust/windows-threading-0.2.1/license-mit"
+      ]
     }
   ]
 }

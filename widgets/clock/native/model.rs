@@ -13,8 +13,8 @@ use windows_sys::Win32::{
 pub const MIN_SIZE: i32 = 120;
 pub const MAX_SIZE: i32 = 1100;
 
-pub const THEMES: [(&str, &str); 9] = [
-    ("lumen", "Lumen"),
+pub const THEMES: [(&str, &str); 16] = [
+    ("lumen", "Lumina Desktop Widgets"),
     ("sunset", "Afterglow"),
     ("paper", "Paper"),
     ("neon", "Nightfall"),
@@ -23,6 +23,13 @@ pub const THEMES: [(&str, &str); 9] = [
     ("rose", "Daybook"),
     ("aurora", "Timeline"),
     ("terminal", "Terminal"),
+    ("flip-light", "Flip White"),
+    ("dot-matrix", "Dot Matrix"),
+    ("lcd", "LCD"),
+    ("analog", "Analog Dial"),
+    ("studio-analog", "Studio Analog · Pro"),
+    ("neon-flip", "Neon Flip · Pro"),
+    ("minimal-digital", "Minimal Digital · Pro"),
 ];
 pub const ZONES: [(&str, &str); 10] = [
     ("local", ""),
@@ -82,11 +89,20 @@ impl Default for Config {
 }
 impl Config {
     pub fn load(root: &Path) -> Result<Self, String> {
-        let own = root.join("config/native-clock.json");
+        Self::load_instance(root, false)
+    }
+    pub fn load_instance(root: &Path, secondary: bool) -> Result<Self, String> {
+        let own = root.join("config").join(Self::file_name(secondary));
         let mut result: Self = if own.exists() {
             serde_json::from_slice(&fs::read(&own).map_err(|e| e.to_string())?).map_err(|e| {
                 format!("Cannot read native clock config: {e}. File left untouched.")
             })?
+        } else if secondary {
+            Self {
+                theme: "paper".into(),
+                size: [280, 160],
+                ..Self::default()
+            }
         } else {
             let source = root.join("config/state.json");
             let mut c = Self::default();
@@ -156,11 +172,20 @@ impl Config {
         }
         Ok(())
     }
+    fn file_name(secondary: bool) -> &'static str {
+        if secondary { "native-clock-two.json" } else { "native-clock.json" }
+    }
+
+    #[cfg(test)]
     pub fn save(&self, root: &Path) -> Result<(), String> {
+        self.save_instance(root, false)
+    }
+
+    pub fn save_instance(&self, root: &Path, secondary: bool) -> Result<(), String> {
         let folder = root.join("config");
         fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-        let dest = folder.join("native-clock.json");
-        let tmp = folder.join("native-clock.json.tmp");
+        let dest = folder.join(Self::file_name(secondary));
+        let tmp = dest.with_extension("json.tmp");
         fs::write(
             &tmp,
             serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?,

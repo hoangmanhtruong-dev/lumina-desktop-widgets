@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "clock-two",
+  "name": "Clock 2",
+  "description": "An independent second clock with its own templates and position.",
+  "icon": "clock",
+  "accent": "#d4af87",
+  "order": 41,
+  "runtime": "native",
+  "hasSettings": true,
+  "surface": "desktop",
+  "nativeEntry": "native/mod.rs"
+}

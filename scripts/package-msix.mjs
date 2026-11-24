@@ -35,30 +35,22 @@ export function findWindowsSdkTool(toolName) {
  * Stage all files required for the MSIX package.
  */
 export function stageMsix(root, stagingDir, options = {}) {
+  const storeExe = path.join(root, 'native-dock', 'target', 'store-build', 'release', 'lumen.exe')
+  const hasStoreExe = fs.statSync(storeExe, { throwIfNoEntry: false })?.isFile()
+  if (!hasStoreExe && !options.stageOnly) {
+    throw new Error('Cannot package MSIX: Store release lumen.exe not found. Run "cargo build --release --locked --features store --target-dir native-dock/target/store-build --manifest-path native-dock/Cargo.toml" first.')
+  }
+
   if (fs.existsSync(stagingDir)) {
     fs.rmSync(stagingDir, { recursive: true, force: true })
   }
   fs.mkdirSync(stagingDir, { recursive: true })
 
-  // 1. Locate lumen.exe binary
-  const releaseExe = path.join(root, 'native-dock', 'target', 'release', 'lumen.exe')
-  const debugExe = path.join(root, 'native-dock', 'target', 'debug', 'lumen.exe')
-  let binarySource = null
-
-  if (fs.existsSync(releaseExe)) {
-    binarySource = releaseExe
-  } else if (fs.existsSync(debugExe)) {
-    binarySource = debugExe
-  }
-
-  if (binarySource) {
-    fs.copyFileSync(binarySource, path.join(stagingDir, 'lumen.exe'))
-    console.log(`Staged binary: ${path.basename(binarySource)} -> staging/lumen.exe`)
+  if (hasStoreExe) {
+    fs.copyFileSync(storeExe, path.join(stagingDir, 'lumen.exe'))
+    console.log('Staged Store release binary: lumen.exe')
   } else {
-    if (!options.stageOnly) {
-      throw new Error('Cannot package MSIX: lumen.exe not found in release or debug targets. Run "cargo build --release --manifest-path native-dock/Cargo.toml" first.')
-    }
-    console.warn('Warning: lumen.exe not found in release or debug targets. Building release binary is recommended before packaging.')
+    console.warn('Store release lumen.exe not found. Staging assets only.')
   }
 
   // 2. Stage AppxManifest.xml
@@ -89,12 +81,48 @@ export function stageMsix(root, stagingDir, options = {}) {
     }
   }
 
+  fs.copyFileSync(path.join(root, 'LICENSE.txt'), path.join(stagingDir, 'LICENSE.txt'))
+  // The Store build ships no Node/npm tooling, so leave those notices out.
+  const licensesRoot = path.join(root, 'LICENSES')
+  fs.cpSync(licensesRoot, path.join(stagingDir, 'LICENSES'), {
+    recursive: true,
+    filter: (src) => {
+      const rel = path.relative(licensesRoot, src).split(path.sep).join('/')
+      return !/^(npm|node)(\/|$)/.test(rel)
+    },
+  })
+  const isTooling = (text) => /^(npm|node)\//.test(text.trim())
+  const mdFile = path.join(stagingDir, 'LICENSES', 'THIRD-PARTY-NOTICES.md')
+  if (fs.existsSync(mdFile)) {
+    const kept = fs.readFileSync(mdFile, 'utf8').split('\n').filter(line => !/\]\((npm|node)\//.test(line))
+    fs.writeFileSync(mdFile, kept.join('\n'))
+  }
+  const txtFile = path.join(stagingDir, 'LICENSES', 'THIRD-PARTY-NOTICES.txt')
+  if (fs.existsSync(txtFile)) {
+    // Blank-line separated blocks, one per component.
+    const blocks = fs.readFileSync(txtFile, 'utf8').split(/\n\s*\n/)
+    const kept = blocks.filter(block => !block.split('\n').some(isTooling))
+    fs.writeFileSync(txtFile, kept.join('\n\n'))
+  }
+  const inventoryFile = path.join(stagingDir, 'LICENSES', 'inventory.json')
+  if (fs.existsSync(inventoryFile)) {
+    const inventory = JSON.parse(fs.readFileSync(inventoryFile, 'utf8'))
+    inventory.entries = inventory.entries.filter(e => e.ecosystem !== 'npm' && e.name !== 'Node.js')
+    fs.writeFileSync(inventoryFile, JSON.stringify(inventory, null, 2))
+  }
+
+
+  const docs = path.join(stagingDir, 'docs')
+  fs.mkdirSync(docs, { recursive: true })
+  fs.copyFileSync(path.join(root, 'docs', 'PRIVACY.txt'), path.join(docs, 'PRIVACY.txt'))
+
   // 5. Stage widgets
   const widgetsStaging = path.join(stagingDir, 'widgets')
   fs.mkdirSync(widgetsStaging, { recursive: true })
   const widgetsDir = path.join(root, 'widgets')
   if (fs.existsSync(widgetsDir)) {
     for (const widgetName of fs.readdirSync(widgetsDir)) {
+
       const widgetPath = path.join(widgetsDir, widgetName)
       if (fs.statSync(widgetPath).isDirectory()) {
         const targetWidget = path.join(widgetsStaging, widgetName)
@@ -115,10 +143,10 @@ export function stageMsix(root, stagingDir, options = {}) {
  */
 export function packageMsix(options = {}) {
   const root = options.root || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-  const stagingDir = options.stagingDir || path.join(root, 'packaging', 'staging')
-  const outputMsix = options.output || path.join(root, 'packaging', 'LuminaDock-0.1.6-x64.msix')
+  const stagingDir = options.stagingDir || path.join(root, 'native-dock', 'target', 'msix-staging')
+  const outputMsix = options.output || path.join(root, 'native-dock', 'target', 'LuminaDesktopWidgets-0.2.2-x64.msix')
 
-  console.log('=== LuminaDock MSIX Packaging Pipeline ===')
+  console.log('=== Lumina Desktop Widgets MSIX Packaging Pipeline ===')
   console.log(`Root: ${root}`)
 
   // 1. Stage files
@@ -142,9 +170,9 @@ export function packageMsix(options = {}) {
     fs.rmSync(outputMsix, { force: true })
   }
 
-  // 4. Run MakeAppx pack /d <stagingDir> /p <outputMsix> /nv /o
+  // 4. Run MakeAppx pack /d <stagingDir> /p <outputMsix> /o
   console.log(`Packing MSIX to ${outputMsix}...`)
-  const packArgs = ['pack', '/d', stagingDir, '/p', outputMsix, '/nv', '/o']
+  const packArgs = ['pack', '/d', stagingDir, '/p', outputMsix, '/o']
   const packResult = spawnSync(makeAppx, packArgs, { stdio: 'inherit' })
 
   if (packResult.status !== 0) {

@@ -1,11 +1,11 @@
 {
   "name": "lumen-native",
-  "version": "0.1.6",
+  "version": "0.2.2",
   "private": true,
   "description": "Native Rust desktop widgets",
   "scripts": {
-    "start": "python run_lumen.py",
-    "build": "python run_native_dock.py --build-only",
+    "start": "run.cmd",
+    "build": "cargo build --release --locked --manifest-path native-dock/Cargo.toml",
     "test": "npm run test:safe && npm run test:msix",
     "check:safe": "node scripts/check-safe.mjs",
     "test:safe": "node --test --test-isolation=none scripts/test-check-safe.mjs",

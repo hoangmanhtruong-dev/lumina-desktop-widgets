@@ -50,6 +50,18 @@ App Settings) must update on every single frame at 120Hz (~8.33 ms/frame):
   draw scrollbars via software SDF (`Buffer::fill_round`), and use integer
   fixed-point math in `fade_list`, `fade_list_edges`, and
   `fade_horizontal_edges`.
+- **Exception — ambient playback decorations (user-approved 2026-11-24)**:
+  Continuous, non-interactive animations that run for as long as media plays
+  are throttled instead of running at 120Hz, and redraw only their own strip
+  of the last frame (no full-window recomposition):
+  - Control Center Now Playing equaliser: `MEDIA_TICK` at 50 ms (~20 fps),
+    partial redraw via `present_eq`; full repaint at most once per second for
+    the progress bar (`widgets/controls/native/mod.rs`).
+  - Music Coverflow sound wave: `wave::TICK_MS` 33 ms (~30 fps), partial
+    redraw via `present_wave` (`widgets/music/native/wave.rs`, `mod.rs`).
+  Reason: full repaints at 120Hz for these cost ~94% of a CPU core while
+  playing. Transitions, hover, scrolling and anything user-driven still follow
+  the 120Hz rule; do not add new exceptions without the user's approval.
 - **Pixel-Aligned Orthogonal Axis & Fast Blitting**: During 1D scrolling, snap
   the orthogonal coordinate to device pixels (`fx == 0` for vertical scroll) so
   cached sprites/cards hit the `chunks_exact(4)` fast path in

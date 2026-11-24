@@ -419,7 +419,7 @@ impl App {
         if !self.dock.auto_hide && !self.dock.intelli_hide {
             return false;
         }
-        if (!self.settings.hwnd.is_null() && IsWindowVisible(self.settings.hwnd) != 0)
+        if self.settings_visible()
             || self.popup.is_some()
             || self.tile_drag.as_ref().is_some_and(|d| d.active)
             || self.resize_drag.is_some()
@@ -470,7 +470,7 @@ impl App {
 
         if self.dock.intelli_hide {
             let fg = GetForegroundWindow();
-            if !fg.is_null() && fg != hwnd && fg != self.settings.hwnd {
+            if !fg.is_null() && fg != hwnd && fg != self.settings_hwnd() {
                 if !is_desktop_or_shell_window(fg) && IsWindowVisible(fg) != 0 && IsIconic(fg) == 0 {
                     let mut fg_rect: RECT = zeroed();
                     GetWindowRect(fg, &mut fg_rect);

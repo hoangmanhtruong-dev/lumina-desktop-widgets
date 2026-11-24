@@ -426,12 +426,12 @@ pub fn stage(root: &Path, release: &Release) -> Result<()> {
     no_links(&base)?;
     fs::create_dir_all(&base).map_err(err)?;
     if base.join("pending.json").exists() || base.join("journal.json").exists() {
-        return Err("An update is already pending; restart Lumen first".into());
+        return Err("An update is already pending; restart Lumina Desktop Widgets first".into());
     }
     let staging = base.join("staged");
     if staging.exists() {
         return Err(
-            "Old staging directory exists; close Lumen and inspect config/updates before retrying"
+            "Old staging directory exists; close Lumina Desktop Widgets and inspect config/updates before retrying"
                 .into(),
         );
     }
@@ -679,7 +679,7 @@ pub fn dispatch() -> bool {
                     CloseHandle(parent);
                     if waited != WAIT_OBJECT_0 {
                         return Err(
-                            "Lumen is still running; close it before applying the update".into(),
+                            "Lumina Desktop Widgets is still running; close it before applying the update".into(),
                         );
                     }
                 }
@@ -708,7 +708,7 @@ pub fn dispatch() -> bool {
                 MessageBoxW(
                     null_mut(),
                     wide(error).as_ptr(),
-                    wide("Lumen update").as_ptr(),
+                    wide("Lumina Desktop Widgets update").as_ptr(),
                     MB_OK | MB_ICONERROR,
                 );
             }
@@ -722,7 +722,7 @@ pub fn dispatch() -> bool {
                 MessageBoxW(
                     null_mut(),
                     wide(e).as_ptr(),
-                    wide("Lumen recovery").as_ptr(),
+                    wide("Lumina Desktop Widgets recovery").as_ptr(),
                     MB_OK | MB_ICONERROR,
                 );
             }

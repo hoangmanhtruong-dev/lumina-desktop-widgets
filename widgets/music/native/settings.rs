@@ -8,41 +8,53 @@ impl State {
         crate::surface::color(&self.config.palette, self.glass.borrow().wallpaper_accent())
     }
     pub(super) fn settings_rows(&self) -> Vec<Row> {
-        vec![
-            Row::section("Audio Source"),
-            Row::choices(205, "Playback source", &self.config.source, vec![
-                Choice::new("auto", "Auto detect", None),
-                Choice::new("smtc", "Universal Media / Spotify", None),
-                Choice::new("ytmusic", "YouTube Music", None),
-            ]),
-            Row::note("Auto detects active playback from Spotify, VLC, Windows Media, or YouTube Music."),
-            Row::section("Account"),
-            Row::accent_button(204, if self.playback.signed_in { "Sign out of YouTube Music" } else { "Sign in to YouTube Music" }, 0x0000ff),
-            Row::note(if self.playback.signed_in { "Sign out clears the session only in Music's dedicated browser profile." } else { "Sign in in the browser, close it, then press Play to reconnect." }),
-            Row::section("Background"),
-            Row::slider(102, "Glass tint", self.config.tint, 0., 100., "%"),
-            Row::slider(103, "Frost strength", self.config.frost_strength, 0., 100., "%"),
-            Row::slider(105, "Background opacity", self.config.opacity, 0., 100., "%"),
-            Row::choices(106, "Surface palette", &self.config.palette, crate::settings_ui::palette_choices()),
-            Row::section("Layout"),
-            Row::choices(201, "Music design", &self.config.design, vec![
+        let mut rows = if crate::license::is_msix_package() {
+            vec![
+                Row::section(crate::locale::tr("Audio Source", "Nguồn âm thanh")),
+                Row::note(crate::locale::tr("Uses active Windows media sessions. Start playback in a compatible player.", "Dùng phiên phát nhạc đang hoạt động của Windows. Hãy bắt đầu phát trong một trình phát tương thích.")),
+            ]
+        } else {
+            vec![
+                    Row::section(crate::locale::tr("Audio Source", "Nguồn âm thanh")),
+                    Row::choices(205, crate::locale::tr("Playback source", "Nguồn phát"), &self.config.source, vec![
+                        Choice::new("auto", crate::locale::tr("Auto detect", "Tự nhận diện"), None),
+                        Choice::new("smtc", "Universal Media / Spotify", None),
+                        Choice::new("ytmusic", "YouTube Music", None),
+                    ]),
+                    Row::note(crate::locale::tr("Auto detects active playback from Spotify, VLC, Windows Media, or YouTube Music.", "Tự nhận diện nội dung đang phát từ Spotify, VLC, Windows Media hoặc YouTube Music.")),
+                    Row::section(crate::locale::tr("Account", "Tài khoản")),
+                    Row::accent_button(204, if self.playback.signed_in { crate::locale::tr("Sign out of YouTube Music", "Đăng xuất YouTube Music") } else { crate::locale::tr("Sign in to YouTube Music", "Đăng nhập YouTube Music") }, 0x0000ff),
+                    Row::note(if self.playback.signed_in { crate::locale::tr("Sign out clears the session only in Music's dedicated browser profile.", "Đăng xuất chỉ xoá phiên trong hồ sơ trình duyệt riêng của Nhạc.") } else { crate::locale::tr("Sign in in the browser, close it, then press Play to reconnect.", "Đăng nhập trong trình duyệt, đóng nó, rồi nhấn Phát để kết nối lại.") }),
+            ]
+        };
+        rows.extend([
+            Row::section(crate::locale::tr("Background", "Nền")),
+            Row::slider(102, crate::locale::tr("Glass tint", "Sắc kính"), self.config.tint, 0., 100., "%"),
+            Row::slider(103, crate::locale::tr("Frost strength", "Độ mờ kính"), self.config.frost_strength, 0., 100., "%"),
+            Row::slider(105, crate::locale::tr("Background opacity", "Độ đậm nền"), self.config.opacity, 0., 100., "%"),
+            Row::choices(106, crate::locale::tr("Surface palette", "Bảng màu bề mặt"), &self.config.palette, crate::settings_ui::palette_choices()),
+            Row::section(crate::locale::tr("Layout", "Bố cục")),
+            Row::templates(201, crate::locale::tr("Music design", "Thiết kế Nhạc"), &self.config.design, vec![
                 Choice::new("coverflow", "Coverflow", None),
-                Choice::new("compact", "Compact", None),
-                Choice::new("turntable", "Turntable", None),
-                Choice::new("orbit", "Orbit", None),
-                Choice::new("disc", "Disc", None),
-            ]),
+                Choice::new("compact", crate::locale::tr("Compact", "Thu gọn"), None),
+                Choice::new("turntable", crate::locale::tr("Turntable", "Mâm đĩa"), None),
+                Choice::new("orbit", crate::locale::tr("Orbit", "Quỹ đạo"), None),
+                Choice::new("disc", crate::locale::tr("Disc", "Đĩa"), None),
+            ],
+                crate::widget_templates::Preview::Music,
+            ),
 
-            Row::note("Themes scale down in place before switching to the pocket player. Minimum size: 168 × 104 DIP. Playback follows the web player."),
-        ]
+            Row::note(crate::locale::tr("Themes scale down in place before switching to the pocket player. Minimum size: 168 × 104 DIP. ", "Các giao diện tự thu nhỏ trước khi chuyển sang trình phát mini. Kích thước tối thiểu: 168 × 104 DIP.")),
+        ]);
+        rows
     }
     pub(super) unsafe fn ensure_settings(&mut self) -> bool {
         let rows = self.settings_rows();
         if self.settings.is_none() {
             match SettingsHost::create(
                 self.hwnd,
-                "Music settings",
-                "Changes here apply only to Music.",
+                crate::locale::tr("Music settings", "Cài đặt Nhạc"),
+                crate::locale::tr("Changes here apply only to Music.", "Thay đổi ở đây chỉ áp dụng cho Nhạc."),
                 self.glass.clone(),
                 rows,
                 NOTIFY,
@@ -104,7 +116,7 @@ impl State {
             (201, Value::Choice(value)) if model::DESIGNS.contains(&value.as_str()) => {
                 self.config.design = value
             }
-            (205, Value::Choice(value)) if model::SOURCES.contains(&value.as_str()) => {
+            (205, Value::Choice(value)) if !crate::license::is_msix_package() && model::SOURCES.contains(&value.as_str()) => {
                 self.config.source = value;
                 self.apply_source_switch();
             }

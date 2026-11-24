@@ -5,7 +5,7 @@ use std::{
     mem::{size_of, transmute_copy, zeroed},
     ptr::{null, null_mut},
     sync::{
-        atomic::{AtomicIsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, Ordering},
         mpsc, Arc,
     },
 };
@@ -42,6 +42,8 @@ pub struct Snapshot {
     pub muted: bool,
     pub mic_volume: Option<f32>,
     pub mic_muted: bool,
+    /// Built-in panel brightness (0–100); `None` when the display has no WMI control.
+    pub brightness: Option<f32>,
     pub errors: Vec<String>,
 }
 #[derive(Clone, Debug)]
@@ -49,81 +51,135 @@ pub struct Command {
     pub control: Control,
     pub value: f32,
 }
+/// Messages to the controls worker thread.
+enum Request {
+    /// Full snapshot (displays, HDR, inputs, audio).
+    Read,
+    Command(Command),
+    /// Audio devices changed (sent from an `IMMNotificationClient` callback).
+    AudioChanged,
+    /// The widget closed: release COM registrations and end the thread.
+    Quit,
+}
 pub struct Worker {
-    tx: mpsc::Sender<Option<Command>>,
+    tx: mpsc::Sender<Request>,
     pub rx: mpsc::Receiver<Snapshot>,
     target: Arc<AtomicIsize>,
+    /// Master volume pushed by Windows; see [`super::live_audio`].
+    pub live: Arc<super::live_audio::Live>,
 }
 impl Worker {
     pub fn new(root: &std::path::Path) -> Result<Self, String> {
         let root = root.to_path_buf();
-        let (tx, requests) = mpsc::channel::<Option<Command>>();
+        let (tx, requests) = mpsc::channel::<Request>();
         let (results, rx) = mpsc::channel();
         let target = Arc::new(AtomicIsize::new(0));
+        let live = Arc::new(super::live_audio::Live::default());
         let worker_target = target.clone();
+        let worker_live = live.clone();
+        // Device notifications arrive on Windows threads; coalesce bursts
+        // (one change fires several callbacks) into a single re-read.
+        let wake_tx = std::sync::Mutex::new(tx.clone());
+        let audio_dirty = Arc::new(AtomicBool::new(false));
+        let worker_dirty = audio_dirty.clone();
+        let wake: Box<dyn Fn() + Send + Sync> = Box::new(move || {
+            if !audio_dirty.swap(true, Ordering::AcqRel) {
+                if let Ok(tx) = wake_tx.lock() {
+                    let _ = tx.send(Request::AudioChanged);
+                }
+            }
+        });
         std::thread::Builder::new()
             .name("lumen-controls".into())
             .spawn(move || unsafe {
                 super::display_restore::configure(&root);
                 super::input_source::configure(&root);
                 let initialized = CoInitializeEx(null(), COINIT_MULTITHREADED as u32) >= 0;
+                let mut endpoint =
+                    super::live_audio::Endpoint::new(worker_live, worker_target.clone(), wake).ok();
+                let bright = super::brightness::Brightness::connect();
                 let mut last_snapshot: Option<Snapshot> = None;
-                while let Ok(command) = requests.recv() {
+                let reply = |state: Snapshot| {
+                    if results.send(state).is_err() {
+                        return false;
+                    }
+                    let hwnd = worker_target.load(Ordering::Acquire) as HWND;
+                    if !hwnd.is_null() {
+                        PostMessageW(hwnd, WORKER_REPLY, 0, 0);
+                    }
+                    true
+                };
+                while let Ok(request) = requests.recv() {
+                    let command = match request {
+                        Request::Quit => break,
+                        Request::AudioChanged => {
+                            worker_dirty.store(false, Ordering::Release);
+                            if let Some(endpoint) = &mut endpoint {
+                                // The default device may have changed; a missing device is
+                                // reported by the snapshot below.
+                                let _ = endpoint.bind();
+                            }
+                            let state = snapshot_audio_only(last_snapshot.clone().unwrap_or_default());
+                            last_snapshot = Some(state.clone());
+                            if !reply(state) {
+                                break;
+                            }
+                            continue;
+                        }
+                        Request::Read => None,
+                        Request::Command(command) => Some(command),
+                    };
                     let is_volume = command.as_ref().is_some_and(|c| c.control.kind.is_volume());
                     let is_mute = command.as_ref().is_some_and(|c| {
                         matches!(c.control.kind, Kind::Mute | Kind::MicMute)
                     });
-                    if is_volume {
+                    if is_volume || is_mute {
                         let c = command.as_ref().unwrap();
-                        let flow = if c.control.kind.is_input() { 1 } else { 0 };
+                        let input = c.control.kind.is_input();
                         let mut state = last_snapshot.clone().unwrap_or_default();
                         state.errors.clear();
-                        match set_volume_fast(flow, c.value) {
-                            Ok(vol) => {
-                                if flow == 1 {
-                                    state.mic_volume = Some(vol);
-                                } else {
-                                    state.volume = Some(vol);
+                        // Output goes through the persistent endpoint; the microphone
+                        // keeps the one-shot path.
+                        if c.control.kind == Kind::Brightness {
+                            match bright.as_ref().map(|b| b.set(c.value)) {
+                                Some(Ok(v)) => state.brightness = Some(v),
+                                Some(Err(e)) => state.errors.insert(0, e),
+                                None => state.errors.insert(0, "Brightness control is unavailable".into()),
+                            }
+                            last_snapshot = Some(state.clone());
+                            if !reply(state) {
+                                break;
+                            }
+                            continue;
+                        }
+                        let result = match (&mut endpoint, input, is_volume) {
+                            (Some(endpoint), false, true) => endpoint.set_volume(c.value).map(|v| (Some(v), None)),
+                            (Some(endpoint), false, false) => endpoint.set_mute(c.value > 0.).map(|m| (None, Some(m))),
+                            (_, _, true) => set_volume_fast(input as i32, c.value).map(|v| (Some(v), None)),
+                            (_, _, false) => set_mute_fast(input as i32, c.value > 0.).map(|m| (None, Some(m))),
+                        };
+                        match result {
+                            Ok((volume, muted)) => {
+                                if let Some(v) = volume {
+                                    if input {
+                                        state.mic_volume = Some(v);
+                                    } else {
+                                        state.volume = Some(v);
+                                    }
+                                }
+                                if let Some(m) = muted {
+                                    if input {
+                                        state.mic_muted = m;
+                                    } else {
+                                        state.muted = m;
+                                    }
                                 }
                             }
-                            Err(e) => {
-                                state.errors.insert(0, e);
-                            }
+                            Err(e) => state.errors.insert(0, e),
                         }
                         last_snapshot = Some(state.clone());
-                        if results.send(state).is_err() {
+                        if !reply(state) {
                             break;
-                        }
-                        let hwnd = worker_target.load(Ordering::Acquire) as HWND;
-                        if !hwnd.is_null() {
-                            PostMessageW(hwnd, WORKER_REPLY, 0, 0);
-                        }
-                        continue;
-                    }
-                    if is_mute {
-                        let c = command.as_ref().unwrap();
-                        let flow = if c.control.kind.is_input() { 1 } else { 0 };
-                        let mut state = last_snapshot.clone().unwrap_or_default();
-                        state.errors.clear();
-                        match set_mute_fast(flow, c.value > 0.) {
-                            Ok(muted) => {
-                                if flow == 1 {
-                                    state.mic_muted = muted;
-                                } else {
-                                    state.muted = muted;
-                                }
-                            }
-                            Err(e) => {
-                                state.errors.insert(0, e);
-                            }
-                        }
-                        last_snapshot = Some(state.clone());
-                        if results.send(state).is_err() {
-                            break;
-                        }
-                        let hwnd = worker_target.load(Ordering::Acquire) as HWND;
-                        if !hwnd.is_null() {
-                            PostMessageW(hwnd, WORKER_REPLY, 0, 0);
                         }
                         continue;
                     }
@@ -133,45 +189,55 @@ impl Worker {
                     });
                     let mut state = match (audio_only, last_snapshot.clone()) {
                         (true, Some(prev)) => snapshot_audio_only(prev),
-                        _ => snapshot(),
+                        _ => {
+                            let mut full = snapshot();
+                            full.brightness = bright.as_ref().and_then(|b| b.read());
+                            full
+                        }
                     };
                     if let Some(error) = error {
                         state.errors.insert(0, error);
                     }
                     last_snapshot = Some(state.clone());
-                    if results.send(state).is_err() {
+                    if !reply(state) {
                         break;
                     }
-                    let hwnd = worker_target.load(Ordering::Acquire) as HWND;
-                    if !hwnd.is_null() {
-                        PostMessageW(hwnd, WORKER_REPLY, 0, 0);
-                    }
                 }
+                // Unregisters both COM callbacks before COM shuts down.
+                drop(endpoint);
                 if initialized {
                     CoUninitialize();
                 }
             })
             .map_err(|error| error.to_string())?;
-        Ok(Self { tx, rx, target })
+        Ok(Self { tx, rx, target, live })
     }
     pub fn attach(&self, hwnd: HWND) {
         self.target.store(hwnd as isize, Ordering::Release);
     }
     pub fn read(&self) {
-        let _ = self.tx.send(None);
+        let _ = self.tx.send(Request::Read);
     }
     pub fn command(&self, command: Command) {
-        let _ = self.tx.send(Some(command));
+        let _ = self.tx.send(Request::Command(command));
     }
 }
-fn hr(value: i32) -> Result<(), String> {
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // The notification callback holds a sender too, so dropping `tx`
+        // alone would never end the thread.
+        self.target.store(0, Ordering::Release);
+        let _ = self.tx.send(Request::Quit);
+    }
+}
+pub(super) fn hr(value: i32) -> Result<(), String> {
     if value < 0 {
         Err(format!("Windows audio API failed (0x{:08X})", value as u32))
     } else {
         Ok(())
     }
 }
-struct Com(*mut c_void);
+pub(super) struct Com(pub(super) *mut c_void);
 impl Drop for Com {
     fn drop(&mut self) {
         unsafe {
@@ -182,11 +248,11 @@ impl Drop for Com {
         }
     }
 }
-unsafe fn method<T: Copy>(object: *mut c_void, index: usize) -> T {
+pub(super) unsafe fn method<T: Copy>(object: *mut c_void, index: usize) -> T {
     let vtable = *(object as *const *const *const c_void);
     transmute_copy(&*vtable.add(index))
 }
-unsafe fn create(clsid: u128, iid: u128) -> Result<Com, String> {
+pub(super) unsafe fn create(clsid: u128, iid: u128) -> Result<Com, String> {
     let mut p = null_mut();
     hr(CoCreateInstance(
         &GUID::from_u128(clsid),
@@ -729,14 +795,6 @@ pub unsafe fn snapshot() -> Snapshot {
         }
         Err(e) => s.errors.push(e),
     }
-    match audio(None, 1) {
-        Ok((d, v, m)) => {
-            s.inputs = d;
-            s.mic_volume = v;
-            s.mic_muted = m;
-        }
-        Err(e) => s.errors.push(e),
-    }
     s
 }
 unsafe fn snapshot_audio_only(mut s: Snapshot) -> Snapshot {
@@ -746,14 +804,6 @@ unsafe fn snapshot_audio_only(mut s: Snapshot) -> Snapshot {
             s.outputs = d;
             s.volume = v;
             s.muted = m;
-        }
-        Err(e) => s.errors.push(e),
-    }
-    match audio(None, 1) {
-        Ok((d, v, m)) => {
-            s.inputs = d;
-            s.mic_volume = v;
-            s.mic_muted = m;
         }
         Err(e) => s.errors.push(e),
     }

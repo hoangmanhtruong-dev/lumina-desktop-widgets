@@ -52,7 +52,12 @@ use windows_sys::Win32::{
     },
 };
 
-const TITLE: &str = "Lumen · Native App Dock";
+unsafe fn dispatch_ui_message(message: &MSG) {
+    let _timing = crate::ui_diagnostics::span(crate::ui_diagnostics::Operation::Dispatch, message.message);
+    DispatchMessageW(message);
+}
+
+const TITLE: &str = "Lumina Desktop Widgets · Native App Dock";
 const KEY_FROM_SEARCH: u32 = WM_APP + 1;
 const WIDGET_POINTER: u32 = WM_APP + 3;
 const WIDGET_REDRAW: u32 = WM_APP + 4;
@@ -107,6 +112,8 @@ enum Icon {
     Image(render::Image),
     Shell(HICON),
 }
+use crate::layouts::Snapshot as LayoutSnapshot;
+
 struct App {
     frame: Option<crate::compositor::Buffer>,
     window_shadow: Option<crate::compositor::WindowShadow>,
@@ -135,7 +142,7 @@ struct App {
     pending_launch: Option<String>,
     caret_on: bool,
     hwnd: HWND,
-    settings: settings::State,
+    settings: Option<crate::settings_ui::Host>,
     popup: Option<popup::Popup>,
     group_selection: Option<group_selection::State>,
     clear_pressed: bool,
@@ -176,6 +183,8 @@ struct App {
     glass: std::rc::Rc<RefCell<Glass>>,
     packages: crate::widget_packages::Registry,
     general: Option<crate::general::Host>,
+    layout_undo: Option<LayoutSnapshot>,
+    monitor_layouts: Option<crate::monitor_layouts::Watcher>,
     started: std::time::Instant,
     cpu_start: u64,
 }
@@ -269,9 +278,288 @@ impl App {
             host.show();
         }
     }
+    unsafe fn widget_layout_bounds(&self, id: &str) -> Result<[i32; 4], String> {
+        let host = self.packages.host(id).ok_or_else(|| format!("Widget unavailable: {id}"))?;
+        let mut rect: RECT = zeroed();
+        if GetWindowRect(host.hwnd(), &mut rect) == 0 {
+            return Err(format!("Could not read widget bounds: {id}"));
+        }
+        Ok([rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top])
+    }
+
+    unsafe fn move_layout_widget(&self, id: &str, [x, y, width, height]: [i32; 4]) -> Result<(), String> {
+        let host = self.packages.host(id).ok_or_else(|| format!("Widget unavailable: {id}"))?;
+        let hwnd = host.hwnd();
+        let mut point = POINT { x, y };
+        if GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_CHILD != 0 {
+            let parent = GetParent(hwnd);
+            if parent.is_null() || ScreenToClient(parent, &mut point) == 0 {
+                return Err(format!("Could not locate widget parent: {id}"));
+            }
+        }
+        if SetWindowPos(hwnd, null_mut(), point.x, point.y, width, height,
+            SWP_NOZORDER | SWP_NOACTIVATE) == 0
+        {
+            return Err(format!("Could not position widget {id}: {}", std::io::Error::last_os_error()));
+        }
+        SendMessageW(hwnd, crate::layouts::SAVE_POSITION, 0, 0);
+        Ok(())
+    }
+
+    unsafe fn restore_layout(&mut self, snapshot: &LayoutSnapshot) -> Result<(), String> {
+        for (id, bounds) in &snapshot.bounds {
+            self.move_layout_widget(id, *bounds)?;
+        }
+        let current = self.widget_visibility();
+        for (id, visible) in &snapshot.visibility {
+            if current.iter().any(|(key, on)| key == id && on != visible) {
+                self.manage(if *visible {
+                    crate::general::Action::Show(id.clone())
+                } else {
+                    crate::general::Action::Hide(id.clone())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    unsafe fn apply_layout(&mut self, layout: crate::layouts::Layout) -> Result<(), String> {
+        use crate::layouts::position;
+        let monitor_window = self.general.as_ref().map_or(self.hwnd, |host| host.hwnd());
+        let monitor = MonitorFromWindow(monitor_window, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return Err("Could not read the monitor work area.".into());
+        }
+        let RECT { left, top, right, bottom } = info.rcWork;
+        let margin = (24. * GetDpiForWindow(monitor_window) as f32 / 96.).round() as i32;
+        let mut after = LayoutSnapshot::default();
+        for &(id, corner) in layout.placements() {
+            self.packages.ensure(id, self.glass.clone(), self.inspect, self.smoke)?;
+            let [_, _, width, height] = self.widget_layout_bounds(id)?;
+            let [x, y] = position([left, top, right, bottom], [width, height], margin, corner);
+            after.bounds.push((id.into(), [x, y, width, height]));
+        }
+        after.visibility = self.widget_visibility().iter().map(|(id, _)| {
+            let visible = (id == "launcher" && layout.dock())
+                || layout.placements().iter().any(|&(selected, _)| id == selected);
+            (id.clone(), visible)
+        }).collect();
+        self.switch_layout(after)
+    }
+
+    unsafe fn switch_layout(&mut self, mut after: LayoutSnapshot) -> Result<(), String> {
+        let mut before = LayoutSnapshot { visibility: self.widget_visibility(), bounds: vec![] };
+        for (id, bounds) in std::mem::take(&mut after.bounds) {
+            let previous = self.widget_layout_bounds(&id)?;
+            if previous != bounds {
+                before.bounds.push((id.clone(), previous));
+                after.bounds.push((id, bounds));
+            }
+        }
+        if after.bounds.is_empty() && after.visibility == before.visibility {
+            return Ok(());
+        }
+        if let Err(error) = self.restore_layout(&after) {
+            return match self.restore_layout(&before) {
+                Ok(()) => Err(error),
+                Err(rollback) => {
+                    self.layout_undo = Some(before);
+                    if let Some(host) = &mut self.general {
+                        host.set_layout_undo(true);
+                    }
+                    Err(format!("{error}. Could not fully restore the prior layout: {rollback}"))
+                }
+            };
+        }
+        self.pending_startup.clear();
+        self.layout_undo = Some(before);
+        if let Some(host) = &mut self.general {
+            host.set_layout_undo(true);
+        }
+        Ok(())
+    }
+
+    unsafe fn capture_personal_layout(&self) -> Result<LayoutSnapshot, String> {
+        let mut desktop = LayoutSnapshot { visibility: self.widget_visibility(), bounds: vec![] };
+        for (id, visible) in &desktop.visibility {
+            if *visible && id != "launcher" {
+                desktop.bounds.push((id.clone(), self.widget_layout_bounds(id)?));
+            }
+        }
+        Ok(desktop)
+    }
+
+    unsafe fn switch_personal_layout(&mut self, saved: LayoutSnapshot) -> Result<(), String> {
+        let mut target = LayoutSnapshot { visibility: self.widget_visibility(), bounds: vec![] };
+        for (id, open) in &mut target.visibility {
+            if let Some((_, saved_open)) = saved.visibility.iter().find(|(key, _)| key == id) {
+                if *saved_open && !crate::license::is_widget_allowed(id) {
+                    return Err(format!("Widget unavailable: {id}"));
+                }
+                *open = *saved_open;
+                if *open && id != "launcher" {
+                    self.packages.ensure(id, self.glass.clone(), self.inspect, self.smoke)?;
+                    if let Some((_, [x, y, w, h])) = saved.bounds.iter().find(|(key, _)| key == id) {
+                        let monitor = MonitorFromPoint(POINT { x: *x, y: *y }, MONITOR_DEFAULTTONEAREST);
+                        let mut info: MONITORINFO = zeroed();
+                        info.cbSize = size_of::<MONITORINFO>() as u32;
+                        if GetMonitorInfoW(monitor, &mut info) == 0 {
+                            return Err("Could not read the monitor work area.".into());
+                        }
+                        let RECT { left, top, right, bottom } = info.rcWork;
+                        target.bounds.push((id.clone(), crate::layouts::fit_bounds(
+                            [left, top, right, bottom], [*x, *y, *w, *h],
+                        )));
+                    }
+                }
+            }
+        }
+        self.switch_layout(target)
+    }
+
+    unsafe fn poll_monitor_layouts(&mut self) -> Result<(), String> {
+        if self.smoke {
+            return Ok(());
+        }
+        let Some(host) = &self.general else {
+            return Ok(());
+        };
+        let Some(rules) = host.monitor_rules() else {
+            self.monitor_layouts = None;
+            return Ok(());
+        };
+        if self.monitor_layouts.is_none() {
+            self.monitor_layouts = Some(crate::monitor_layouts::Watcher::start().map_err(|error| error.to_string())?);
+        }
+        let Some(external) = self.monitor_layouts.as_mut().and_then(|watcher| watcher.transition()) else {
+            return Ok(());
+        };
+        let Some(target) = rules.layout(external).cloned() else {
+            return Ok(());
+        };
+        let _timing = crate::ui_diagnostics::span(crate::ui_diagnostics::Operation::ChangeLayout, 4);
+        let foreground = GetForegroundWindow();
+        let result = self.apply_monitor_target(&target);
+        if !foreground.is_null() && IsWindowVisible(foreground) != 0 && GetForegroundWindow() != foreground {
+            SetForegroundWindow(foreground);
+        }
+        if result.is_ok() {
+            crate::logger::info("layouts", if external { "Applied external monitor layout" } else { "Applied layout after external monitor removal" });
+        }
+        result
+    }
+
+    unsafe fn apply_monitor_target(&mut self, target: &crate::monitor_layouts::Target) -> Result<(), String> {
+        use crate::monitor_layouts::Target;
+        match target {
+            Target::Preset(layout) => self.apply_layout(*layout),
+            Target::Personal(name) => {
+                let host = self.general.as_ref().ok_or("Widget Manager is unavailable")?;
+                let snapshot = host.personal_layout(name)?;
+                self.switch_personal_layout(snapshot)
+            }
+        }
+    }
+
+    unsafe fn undo_layout(&mut self) -> Result<(), String> {
+        if let Some(snapshot) = self.layout_undo.take() {
+            if let Err(error) = self.restore_layout(&snapshot) {
+                self.layout_undo = Some(snapshot);
+                return Err(error);
+            }
+        }
+        if let Some(host) = &mut self.general {
+            host.set_layout_undo(false);
+        }
+        Ok(())
+    }
+
+    unsafe fn smoke_layouts(&mut self) -> Result<(), String> {
+        use crate::{general::Action, layouts::Layout};
+        let before = self.widget_visibility();
+        for layout in Layout::ALL {
+            self.manage(Action::ApplyLayout(layout))?;
+            let visible = self.widget_visibility();
+            let expected = visible.iter().all(|(id, open)| {
+                *open == ((id == "launcher" && layout.dock())
+                    || layout.placements().iter().any(|&(selected, _)| id == selected))
+            });
+            let Some(snapshot) = &self.layout_undo else {
+                return Err(format!("Layout {} did not retain an undo snapshot", layout.key()));
+            };
+            if !expected {
+                return Err(format!("Unexpected visibility for layout {}", layout.key()));
+            }
+            let previous_bounds = snapshot.bounds.clone();
+            self.manage(Action::UndoLayout)?;
+            if self.widget_visibility() != before {
+                return Err(format!("Undo did not restore visibility for {}", layout.key()));
+            }
+            for (id, bounds) in previous_bounds {
+                if self.widget_layout_bounds(&id)? != bounds {
+                    return Err(format!("Undo did not restore position for {id}"));
+                }
+            }
+        }
+        let snapshot = self.capture_personal_layout()?;
+        self.manage(Action::ApplyLayout(Layout::Focus))?;
+        self.switch_personal_layout(snapshot.clone())?;
+        if self.widget_visibility() != snapshot.visibility {
+            return Err("Personal layout did not restore saved visibility".into());
+        }
+        for (id, bounds) in snapshot.bounds {
+            if self.widget_layout_bounds(&id)? != bounds {
+                return Err(format!("Personal layout did not restore saved bounds for {id}"));
+            }
+        }
+        use crate::monitor_layouts::{Rules, Target};
+        let rules = Rules {
+            connected: Some(Target::Preset(Layout::Work)),
+            disconnected: Some(Target::Preset(Layout::Minimal)),
+        };
+        for (external, expected_widget) in [(true, "calendar"), (false, "clock")] {
+            self.apply_monitor_target(rules.layout(external).unwrap())?;
+            if !self.widget_visibility().iter().any(|(id, open)| id == expected_widget && *open) {
+                return Err(format!("Monitor rule did not show {expected_widget}"));
+            }
+            self.manage(Action::UndoLayout)?;
+            if self.widget_visibility() != before {
+                return Err("Undo did not restore visibility after the monitor rule".into());
+            }
+        }
+        crate::safe_println!("native-layouts-smoke-ok");
+        Ok(())
+    }
+
     unsafe fn manage(&mut self, action: crate::general::Action) -> Result<(), String> {
         use crate::general::Action::*;
         match &action {
+            ApplyLayout(layout) => {
+                let _timing = crate::ui_diagnostics::span(crate::ui_diagnostics::Operation::ChangeLayout, 1);
+                self.apply_layout(*layout)?;
+            }
+            UndoLayout => {
+                let _timing = crate::ui_diagnostics::span(crate::ui_diagnostics::Operation::ChangeLayout, 2);
+                self.undo_layout()?;
+            }
+            SavePersonalLayout | ApplyPersonalLayout(_) if !crate::store_pro::owned() => {
+                return Err(crate::locale::tr("Personal layouts require Lumina Pro.", "Bố cục cá nhân cần Lumina Pro.").into());
+            }
+            SavePersonalLayout => {
+                let desktop = self.capture_personal_layout()?;
+                if let Some(host) = &mut self.general {
+                    host.save_personal_layout(desktop)?;
+                }
+            }
+            ApplyPersonalLayout(name) => {
+                let _timing = crate::ui_diagnostics::span(crate::ui_diagnostics::Operation::ChangeLayout, 3);
+                if let Some(host) = &self.general {
+                    let snapshot = host.personal_layout(name)?;
+                    self.switch_personal_layout(snapshot)?;
+                }
+            }
             RefreshGlass => {
                 self.notify_wallpaper_changed(self.hwnd);
             }
@@ -283,7 +571,7 @@ impl App {
                 if *pinned {
                     if !crate::license::is_widget_allowed(id) {
                         crate::license::open_store_purchase();
-                        return Err(format!("{id} requires Lumina Pro ($4.99)"));
+                        return Err(crate::license::requires_pro(id));
                     }
                     if !self.dock.pinned_widgets.iter().any(|p| p == id) {
                         self.dock.pinned_widgets.push(id.clone());
@@ -313,7 +601,7 @@ impl App {
                 } else {
                     if !crate::license::is_widget_allowed(id) {
                         crate::license::open_store_purchase();
-                        return Err(format!("{id} requires Lumina Pro ($4.99)"));
+                        return Err(crate::license::requires_pro(id));
                     }
                     self.packages
                         .ensure(id, self.glass.clone(), self.inspect, self.smoke)?;
@@ -337,9 +625,7 @@ impl App {
                     self.frame = None;
                     self.background = None;
                     self.list_base = None;
-                    if !self.settings.hwnd.is_null() {
-                        ShowWindow(self.settings.hwnd, SW_HIDE);
-                    }
+                    self.hide_settings();
                 } else if let Some(h) = self.packages.host_mut(id) {
                     h.hide();
                 }
@@ -364,8 +650,9 @@ impl App {
             }
         }
         if let Settings(id) = action {
-            if id == "launcher" && !self.settings.hwnd.is_null() {
-                SetForegroundWindow(self.settings.hwnd);
+            let settings = self.settings_hwnd();
+            if id == "launcher" && !settings.is_null() {
+                SetForegroundWindow(settings);
             }
         }
         Ok(())
@@ -379,7 +666,7 @@ impl App {
     unsafe fn toggle_package(&mut self, id: &str) {
         if !crate::license::is_widget_allowed(id) {
             crate::license::open_store_purchase();
-            self.status = format!("{id} requires Lumina Pro ($4.99)");
+            self.status = crate::license::requires_pro(id);
             InvalidateRect(self.hwnd, null(), 0);
             return;
         }
@@ -468,16 +755,8 @@ impl App {
         let (x, y) = xy(lparam);
         let mut cursor = POINT { x, y };
         ClientToScreen(hwnd, &mut cursor);
-        let scale = if hwnd == self.settings.hwnd {
-            self.settings.dpi
-        } else {
-            self.dpi
-        };
-        let min = if hwnd == self.settings.hwnd {
-            [420, 420]
-        } else {
-            crate::geometry::DOCK_MIN
-        };
+        let scale = self.dpi;
+        let min = crate::geometry::DOCK_MIN;
         let mut r = crate::geometry::resized(
             drag.bounds,
             drag.edge,
@@ -861,9 +1140,7 @@ impl App {
         self.set_accent(color);
         self.background_key.clear();
         InvalidateRect(hwnd, null(), 0);
-        if !self.settings.hwnd.is_null() {
-            InvalidateRect(self.settings.hwnd, null(), 0);
-        }
+        self.sync_settings();
     }
     unsafe fn open_item(&mut self, hwnd: HWND, index: usize) {
         let Some(item) = self.dock.items.get(index) else {
@@ -993,8 +1270,8 @@ impl App {
             return;
         }
         if button + 1 == items.len() {
-            if !self.settings.hwnd.is_null() && IsWindowVisible(self.settings.hwnd) != 0 {
-                ShowWindow(self.settings.hwnd, SW_HIDE);
+            if self.settings_visible() {
+                self.hide_settings();
                 InvalidateRect(hwnd, null(), 0);
                 return;
             }
@@ -1004,7 +1281,7 @@ impl App {
         if let Some(Some(id)) = items.get(button) {
             if !crate::license::is_widget_allowed(id) {
                 crate::license::open_store_purchase();
-                self.status = format!("{id} requires Lumina Pro ($4.99)");
+                self.status = crate::license::requires_pro(id);
                 InvalidateRect(hwnd, null(), 0);
                 return;
             }
@@ -2100,9 +2377,6 @@ fn xy(lparam: LPARAM) -> (i32, i32) {
         ((lparam >> 16) as u16 as i16) as i32,
     )
 }
-unsafe fn round_window(hwnd: HWND, _scale: f32, _radius: i32) {
-    SetWindowRgn(hwnd, null_mut(), 0);
-}
 thread_local! {static SEARCH_PALETTE:std::cell::Cell<Option<(HWND,HWND,HBRUSH,u32)>>=const{std::cell::Cell::new(None)};}
 // This subclass paints only our own search control's empty-state hint. It is
 // local to this Edit HWND, with no keyboard hooks or global input observation.
@@ -2283,7 +2557,9 @@ unsafe extern "system" fn wndproc(
                 SetTimer(hwnd, SMOKE_TIMER, 5000, None);
             } else {
                 // One-shot update check ~5 minutes after startup or restart.
-                SetTimer(hwnd, UPDATE_CHECK_TIMER, 5 * 60 * 1000, None);
+                if !crate::license::is_msix_package() {
+                    SetTimer(hwnd, UPDATE_CHECK_TIMER, 5 * 60 * 1000, None);
+                }
             }
             0
         }
@@ -2412,9 +2688,7 @@ unsafe extern "system" fn wndproc(
         WM_DISPLAYCHANGE => {
             app.background_key.clear();
             InvalidateRect(hwnd, null(), 0);
-            if !app.settings.hwnd.is_null() {
-                InvalidateRect(app.settings.hwnd, null(), 0);
-            }
+            app.sync_settings();
             0
         }
         WM_SETTINGCHANGE | WM_THEMECHANGED | 0x0320 => {
@@ -2842,6 +3116,14 @@ unsafe extern "system" fn wndproc(
             InvalidateRect(hwnd, null(), 0);
             0
         }
+        message if message == settings::NOTIFY => {
+            app.settings_notified();
+            0
+        }
+        WM_TIMER if wparam == settings::SAVE_TIMER => {
+            app.flush_settings();
+            0
+        }
         WM_TIMER if wparam == MOTION_TIMER => {
             app.motion_tick(hwnd);
             0
@@ -2932,6 +3214,12 @@ unsafe extern "system" fn wndproc(
                     }
                 }
             }
+            if let Err(error) = app.poll_monitor_layouts() {
+                crate::logger::warn("layouts", &error);
+                if let Some(host) = &mut app.general {
+                    host.report_error(&error);
+                }
+            }
             app.refresh_manager();
             app.packages.tick();
             if let Some(items) = app.catalog_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
@@ -2988,11 +3276,8 @@ unsafe extern "system" fn wndproc(
             if let Some(host) = &mut app.general {
                 host.hide();
             }
-            if !app.settings.hwnd.is_null() {
-                let settings_hwnd = app.settings.hwnd;
-                app.settings.hwnd = null_mut();
-                DestroyWindow(settings_hwnd);
-            }
+            KillTimer(hwnd, settings::SAVE_TIMER);
+            drop(app.settings.take());
             let mut rect: RECT = zeroed();
             GetWindowRect(hwnd, &mut rect);
             if app.dock.auto_hide || app.dock.intelli_hide {
@@ -3048,26 +3333,33 @@ unsafe extern "system" fn wndproc(
 }
 
 pub fn run() -> Result<(), String> {
+    let smoke = std::env::args().any(|a| a == "--smoke-test");
+    if !smoke {
+        crate::ui_diagnostics::start();
+    }
+    let startup_timing = crate::ui_diagnostics::span(crate::ui_diagnostics::Operation::Startup, 0);
     let _apartment = crate::catalog::Apartment::new();
     let _graphics = render::Runtime::start()?;
     let root = model::root();
     if crate::update::portable(&root) {
         let folder = root.join("config");
-        std::fs::create_dir_all(&folder).map_err(|e|format!("Extract Lumen to a writable user folder (not Program Files). Cannot create its config folder: {e}"))?;
+        std::fs::create_dir_all(&folder).map_err(|e|format!("Extract Lumina Desktop Widgets to a writable user folder (not Program Files). Cannot create its config folder: {e}"))?;
         let probe = folder.join(format!(".write-check-{}", std::process::id()));
         let file=std::fs::OpenOptions::new().write(true).create_new(true).open(&probe)
-            .map_err(|e|format!("Lumen needs write access to its config folder. Move the extracted folder to Downloads or another writable location: {e}"))?;
+            .map_err(|e|format!("Lumina Desktop Widgets needs write access to its config folder. Move the extracted folder to Downloads or another writable location: {e}"))?;
         drop(file);
         std::fs::remove_file(probe).map_err(|e| e.to_string())?;
     }
     let mut dock = Dock::load(&root)?;
+    if crate::license::is_msix_package() && !root.join("config/native-dock.json").exists() {
+        dock.sync_desktop = false;
+    }
     let accent_color = crate::accent::system_accent()
         .map(crate::accent::vivid)
         .unwrap_or_else(|| crate::accent::vivid(crate::accent::FALLBACK));
     if dock.theme == crate::accent::THEME {
         dock.light = crate::accent::light(accent_color);
     }
-    let smoke = std::env::args().any(|a| a == "--smoke-test");
     let inspect = std::env::args().any(|a| a == "--inspect");
     // All UI calls run on this thread; the boxed state outlives the native window.
     unsafe {
@@ -3207,7 +3499,7 @@ pub fn run() -> Result<(), String> {
             pending_launch: None,
             caret_on: true,
             hwnd: null_mut(),
-            settings: settings::State::default(),
+            settings: None,
             popup: None,
             group_selection: None,
             clear_pressed: false,
@@ -3222,6 +3514,8 @@ pub fn run() -> Result<(), String> {
             glass: std::rc::Rc::new(RefCell::new(Glass::new(dock.blur, dpi))),
             packages: crate::widget_packages::Registry::discover(&root),
             general: None,
+            layout_undo: None,
+            monitor_layouts: None,
             root,
             desktop_watch: None,
             dock,
@@ -3347,12 +3641,30 @@ pub fn run() -> Result<(), String> {
         } else if crate::motion::low_power() {
             crate::glass::trim_working_set();
         }
+        if crate::license::is_msix_package() && !smoke {
+            app.borrow_mut().ensure_general();
+        }
         if std::env::args().any(|a| a == "--manage-widgets") {
             app.borrow_mut().show_general();
         }
+        if smoke && std::env::args().any(|a| a == "--smoke-layouts") {
+            let tested = app.borrow_mut().smoke_layouts();
+            if let Err(error) = tested {
+                DestroyWindow(hwnd);
+                CloseHandle(mutex);
+                return Err(error);
+            }
+        }
+        drop(startup_timing);
         let mut message: MSG = zeroed();
         loop {
-            let result = GetMessageW(&mut message, null_mut(), 0, 0);
+            // A continuous stream of posted frame messages can otherwise
+            // keep GetMessage from reaching hardware input.
+            let result = if PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE | PM_QS_INPUT) != 0 {
+                i32::from(message.message != WM_QUIT)
+            } else {
+                GetMessageW(&mut message, null_mut(), 0, 0)
+            };
             if result <= 0 {
                 if result == -1 {
                     DestroyWindow(hwnd);
@@ -3382,22 +3694,24 @@ pub fn run() -> Result<(), String> {
                 let mut pending: MSG = zeroed();
                 let mut pumped = 0;
                 while pumped < 16
+                    && ((GetQueueStatus(QS_INPUT) >> 16) & QS_INPUT == 0)
                     && PeekMessageW(&mut pending, null_mut(), WM_PAINT, WM_PAINT, PM_REMOVE) != 0
                 {
-                    DispatchMessageW(&pending);
+                    dispatch_ui_message(&pending);
                     pumped += 1;
                 }
                 let mut timers = 0;
                 while timers < 16
+                    && ((GetQueueStatus(QS_INPUT) >> 16) & QS_INPUT == 0)
                     && PeekMessageW(&mut pending, null_mut(), WM_TIMER, WM_TIMER, PM_REMOVE) != 0
                 {
-                    DispatchMessageW(&pending);
+                    dispatch_ui_message(&pending);
                     timers += 1;
                 }
             }
             let was_paint = message.message == WM_PAINT;
             TranslateMessage(&message);
-            DispatchMessageW(&message);
+            dispatch_ui_message(&message);
             if was_paint
                 && ((GetQueueStatus(QS_PAINT) >> 16) & QS_PAINT == 0)
             {

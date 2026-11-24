@@ -667,6 +667,28 @@ impl Buffer {
             }
         }
     }
+    /// Copies device-pixel columns `x0..x1`, rows `y0..y1` from a same-size buffer
+    /// (pure memory copy; used to keep a static side panel over scrolled content).
+    pub unsafe fn copy_region_from(&mut self, source: &Self, x0: i32, y0: i32, x1: i32, y1: i32) {
+        if self.width != source.width || self.height != source.height {
+            return;
+        }
+        let (x0, x1) = (x0.clamp(0, self.width), x1.clamp(0, self.width));
+        let (y0, y1) = (y0.clamp(0, self.height), y1.clamp(0, self.height));
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        GdiFlush();
+        let size = (self.width * self.height * 4) as usize;
+        let dst = std::slice::from_raw_parts_mut(self.bits, size);
+        let src = std::slice::from_raw_parts(source.bits, size);
+        let stride = self.width as usize * 4;
+        for y in y0 as usize..y1 as usize {
+            let a = y * stride + x0 as usize * 4;
+            let b = y * stride + x1 as usize * 4;
+            dst[a..b].copy_from_slice(&src[a..b]);
+        }
+    }
     pub unsafe fn copy_from(&self, source: HDC) {
         BitBlt(
             self.dc,

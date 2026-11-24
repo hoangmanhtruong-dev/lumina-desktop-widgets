@@ -78,7 +78,6 @@ def main() -> int:
         args.no_build = True
     environment = os.environ.copy()
     environment["LUMEN_PYTHON"] = sys.executable
-    environment["LUMINA_DEV_PRO"] = "1"
     try:
         if not (args.check or args.build_only or args.smoke_test):
             import startup_windows

@@ -14,6 +14,7 @@ pub struct Config {
     pub position: Option<[i32; 2]>,
     pub size: [i32; 2],
     pub opacity: f32,
+    pub template: crate::settings_ui::WidgetTemplate,
     pub tint: f32,
     pub frost_strength: f32,
     pub blur: f32,
@@ -29,6 +30,7 @@ impl Default for Config {
             position: None,
             size: [270, 180],
             opacity: 100.,
+            template: Default::default(),
             tint: 40.,
             frost_strength: 100.,
             blur: 4.,
@@ -82,7 +84,8 @@ impl Default for PowerState {
 }
 
 impl PowerState {
-    pub fn sample(&mut self) {
+    pub fn sample(&mut self) -> bool {
+        let before = self.display_values();
         unsafe {
             let mut status: SYSTEM_POWER_STATUS = zeroed();
             if GetSystemPowerStatus(&mut status) != 0 {
@@ -102,5 +105,17 @@ impl PowerState {
             }
             self.uptime_secs = GetTickCount64() / 1000;
         }
+        before != self.display_values()
+    }
+
+    fn display_values(&self) -> (bool, bool, bool, u8, Option<u32>, u64) {
+        (
+            self.ac_online,
+            self.battery_present,
+            self.charging,
+            self.percent,
+            self.time_remaining_secs.map(|seconds| seconds / 60),
+            self.uptime_secs / 60,
+        )
     }
 }

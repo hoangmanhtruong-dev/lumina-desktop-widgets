@@ -1,6 +1,11 @@
-//! Lumina Pro Licensing System.
+//! Lumina Pro licensing for the **portable/source edition only**.
 //!
-//! Gates premium features across LuminaDock:
+//! The Microsoft Store edition does not use this tier model: `current_tier()`
+//! returns Pro for packaged builds and the optional paid add-on (three clock
+//! faces, product `lumina_pro`) is handled by `store_pro.rs`. The price and
+//! product id below are not used by the Store edition.
+//!
+//! Gates premium features across Lumina Desktop Widgets:
 //! - Free: Standard Dock, Clock, Calendar, standard glass.
 //! - Pro ($4.99): Parabolic/Gaussian Dock Magnification, Auto-Hide & 4-edge positioning,
 //!   Spotify/YouTube Coverflow Music widget, Control Center, Sticky Notes, custom tint/theme filters.
@@ -11,6 +16,10 @@
 use std::sync::atomic::{AtomicI8, Ordering};
 
 pub const PRO_PRICE: &str = "$4.99";
+/// "<what> requires Lumina Pro (<price>)" in the UI language.
+pub fn requires_pro(what: &str) -> String {
+    format!("{what} {} ({PRO_PRICE})", crate::locale::tr("requires Lumina Pro", "cần Lumina Pro"))
+}
 pub const STORE_PRODUCT_ID: &str = "9NBLGGH42TH0";
 pub const STORE_PURCHASE_URI: &str = "ms-windows-store://pdp/?productid=9NBLGGH42TH0";
 pub const STORE_WEB_FALLBACK: &str = "https://apps.microsoft.com/detail/9NBLGGH42TH0";
@@ -52,6 +61,10 @@ pub fn reset_dev_override() {
 
 /// Returns the active license tier.
 pub fn current_tier() -> Tier {
+    // The Store edition includes all features that it ships, without a purchase.
+    if is_msix_package() {
+        return Tier::Pro;
+    }
     match DEV_PRO_OVERRIDE.load(Ordering::SeqCst) {
         1 => return Tier::Pro,
         -1 => return Tier::Free,
@@ -120,19 +133,7 @@ pub fn current_tier() -> Tier {
 
 /// Returns true if running inside an MSIX / AppX package container (e.g. installed from Microsoft Store).
 pub fn is_msix_package() -> bool {
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetCurrentPackageFullName(
-            packageFullNameLength: *mut u32,
-            packageFullName: *mut u16,
-        ) -> i32;
-    }
-    let mut len: u32 = 0;
-    unsafe {
-        let err = GetCurrentPackageFullName(&mut len, std::ptr::null_mut());
-        // 15700 = APPMODEL_ERROR_NO_PACKAGE (running as standalone Win32 / unpackaged)
-        err != 15700 && len > 0
-    }
+    crate::model::package_family().is_some()
 }
 
 /// Returns true if the user has an active Lumina Pro license or developer bypass.
@@ -151,18 +152,16 @@ pub fn is_feature_allowed(feature: Feature) -> bool {
         | Feature::DockEdgePositioning
         | Feature::MusicCoverflow
         | Feature::ControlCenter
-        | Feature::StickyNotes
         | Feature::CustomTintFilters => false,
+        Feature::StickyNotes => true,
     }
 }
 
 /// Returns true if a widget package is allowed in the current tier.
-/// - Free: launcher, clock, calendar
-/// - Pro: music (Coverflow), controls (Control Center), notes (Sticky Notes)
+/// - Pro outside the Store build: Music and Control Center.
 pub fn is_widget_allowed(widget_id: &str) -> bool {
     match widget_id {
-        "launcher" | "clock" | "calendar" => true,
-        "music" | "controls" | "notes" => is_pro(),
+        "music" | "controls" => is_pro(),
         _ => true,
     }
 }
@@ -208,6 +207,9 @@ pub fn is_theme_allowed(theme: &str) -> bool {
 /// Triggers the Microsoft Store purchase page (`ms-windows-store://...`).
 /// Falls back to default browser web store if Store URI fails.
 pub fn open_store_purchase() -> bool {
+    if is_msix_package() {
+        return false;
+    }
     unsafe {
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
         use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -276,7 +278,7 @@ mod tests {
         // Pro widgets blocked
         assert!(!is_widget_allowed("music"));
         assert!(!is_widget_allowed("controls"));
-        assert!(!is_widget_allowed("notes"));
+        assert!(is_widget_allowed("notes"));
 
         // Dock magnification & auto-hide blocked
         assert!(!is_magnification_allowed());
@@ -337,11 +339,11 @@ mod tests {
             Feature::DockEdgePositioning,
             Feature::MusicCoverflow,
             Feature::ControlCenter,
-            Feature::StickyNotes,
             Feature::CustomTintFilters,
         ] {
             assert!(!is_feature_allowed(feat));
         }
+        assert!(is_feature_allowed(Feature::StickyNotes));
 
         set_dev_override(Some(true));
         for feat in [

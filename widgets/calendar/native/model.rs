@@ -3,8 +3,9 @@ use std::{fs, path::Path};
 pub const MIN_WIDTH: i32 = 168;
 pub const MIN_HEIGHT: i32 = 190;
 
-pub const THEMES: [&str; 9] = [
-    "lumen", "almanac", "blocks", "pop", "prism", "grove", "mist", "agenda", "soft",
+pub const THEMES: [&str; 13] = [
+    "lumen", "almanac", "blocks", "pop", "prism", "grove", "mist", "agenda", "soft", "poster",
+    "timeline", "year", "ring",
 ];
 pub const MONTHS: [&str; 12] = [
     "January",

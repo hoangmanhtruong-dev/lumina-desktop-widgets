@@ -145,6 +145,9 @@ struct State {
 }
 pub struct Host {
     state: Box<RefCell<State>>,
+    /// Window handle, readable while State is borrowed: the dock may ask for it
+    /// from a message that arrives during this widget's own paint/show.
+    hwnd: HWND,
 }
 pub fn should_open(root: &Path) -> bool {
     model::Board::load(root).is_ok_and(|b| b.open)
@@ -311,7 +314,7 @@ impl Host {
                     WS_EX_TOOLWINDOW
                 },
             wide(CLASS).as_ptr(),
-            wide("Lumen · Sticky Notes").as_ptr(),
+            wide("Lumina Desktop Widgets · Sticky Notes").as_ptr(),
             WS_POPUP | WS_THICKFRAME,
             r.left,
             r.top,
@@ -325,7 +328,7 @@ impl Host {
         if hwnd.is_null() {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        SetWindowTextW(hwnd, wide("Lumen · Sticky Notes").as_ptr());
+        SetWindowTextW(hwnd, wide("Lumina Desktop Widgets · Sticky Notes").as_ptr());
         windows_sys::Win32::UI::Shell::DragAcceptFiles(hwnd, 1);
         {
             let mut state = s.borrow_mut();
@@ -341,7 +344,8 @@ impl Host {
             s.borrow().board.notes.len(),
             std::process::id()
         );
-        Ok(Self { state: s })
+        let hwnd = s.borrow().hwnd;
+        Ok(Self { state: s, hwnd })
     }
     pub unsafe fn show(&mut self) {
         let mut s = self.state.borrow_mut();
@@ -366,7 +370,7 @@ impl Host {
     }
     /// Entry points for the shared widget manager; preserve notes and bounds.
     pub fn hwnd(&self) -> HWND {
-        self.state.borrow().hwnd
+        self.hwnd
     }
     pub unsafe fn is_visible(&self) -> bool {
         IsWindowVisible(self.hwnd()) != 0
@@ -2610,6 +2614,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             drop(s);
             DefWindowProcW(hwnd, msg, w, l)
         }
+        crate::layouts::SAVE_POSITION => {
+            s.bounds();
+            0
+        }
         WM_EXITSIZEMOVE => {
             let s = &mut *s;
             crate::widget_interaction::exit_size_move(hwnd, &mut s.moving, &mut s.resizing);
@@ -3187,7 +3195,7 @@ mod tests {
             let glass = Rc::new(RefCell::new(Glass::new(13., 1.)));
             glass.borrow_mut().refresh();
             let mut host = Host::create(&root, glass, true, true).unwrap();
-            assert_eq!(window_text(host.hwnd()), "Lumen · Sticky Notes");
+            assert_eq!(window_text(host.hwnd()), "Lumina Desktop Widgets · Sticky Notes");
             {
                 let mut s = host.state.borrow_mut();
                 for body in [

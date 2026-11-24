@@ -84,7 +84,7 @@ impl Registry {
             include!(concat!(env!("OUT_DIR"), "/widget_definitions.rs"));
         let definitions: HashMap<_, _> = definitions.into_iter().map(|d| (d.id, d)).collect();
         let mut manifests = vec![];
-        if let Ok(dirs) = std::fs::read_dir(root.join("widgets")) {
+        if let Ok(dirs) = std::fs::read_dir(crate::model::resource_root(root).join("widgets")) {
             for dir in dirs.flatten() {
                 let path = dir.path().join("widget.json");
                 if !path.is_file() {
@@ -278,7 +278,7 @@ mod tests {
         let registry = Registry::discover(&crate::model::root());
         let ids = registry.ids();
         for id in [
-            "launcher", "music", "notes", "calendar", "clock", "controls",
+            "launcher", "music", "notes", "calendar", "clock", "clock-two", "controls",
         ] {
             assert!(ids.iter().any(|v| v == id));
         }

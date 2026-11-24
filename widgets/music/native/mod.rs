@@ -9,9 +9,10 @@ mod model;
 mod responsive;
 mod session;
 mod settings;
-mod smtc;
+pub(crate) mod smtc;
 mod themes;
 mod view;
+mod wave;
 use crate::{
     compositor::{Buffer, WindowShadow},
     glass::Glass,
@@ -59,6 +60,15 @@ struct State {
     spin_updated: Instant,
     spin_active: bool,
     coverflow_anim: Option<coverflow::Transition>,
+    /// Direction of a Next/Previous press awaiting the player's new track.
+    skip_hint: Option<(i32, Instant)>,
+    wave: wave::Wave,
+    meter: Option<wave::Meter>,
+    wave_active: bool,
+    /// Where the wave sits in the last frame (DIPs), if shown.
+    wave_band: Option<[f32; 4]>,
+    /// The last frame without the wave, for redrawing only its strip.
+    wave_base: Option<Buffer>,
     anim_clock: Option<crate::motion::FrameClock>,
     frame_queued: bool,
     images: HashMap<String, Image>,
@@ -130,6 +140,9 @@ impl State {
         }
     }
     fn use_smtc(&self) -> bool {
+        if crate::license::is_msix_package() {
+            return true;
+        }
         match self.config.source.as_str() {
             "smtc" => true,
             "ytmusic" => false,
@@ -147,6 +160,9 @@ impl State {
         }
     }
     fn toggle_source(&mut self) {
+        if crate::license::is_msix_package() {
+            return;
+        }
         self.config.source = match self.config.source.as_str() {
             "auto" => "smtc".into(),
             "smtc" => "ytmusic".into(),
@@ -208,6 +224,14 @@ impl State {
                 }
                 self.art_files.insert(url.clone(), file.clone());
             }
+        }
+        let placeholder = smtc.artist.is_empty()
+            && (smtc.title == "Media Track" || smtc.title == format!("{} Audio", smtc.source_app));
+        if placeholder
+            && !self.playback.title.is_empty()
+            && self.skip_hint.is_some_and(|(_, at)| at.elapsed() < std::time::Duration::from_millis(2500))
+        {
+            return;
         }
         let synthetic_id = if !smtc.title.is_empty() || !smtc.artist.is_empty() {
             format!("smtc:{}\0{}", smtc.title, smtc.artist)
@@ -280,6 +304,9 @@ impl State {
         }
     }
     fn send(&mut self, value: serde_json::Value) {
+        if crate::license::is_msix_package() {
+            return;
+        }
         let action = value["action"].as_str().unwrap_or("unknown").to_owned();
         crate::logger::info("music", format!("backend action={action}"));
         if self.backend.as_mut().is_some_and(|b| b.exited()) {
@@ -328,8 +355,14 @@ impl State {
                 self.pressed = None;
                 KillTimer(self.hwnd, 93);
                 KillTimer(self.hwnd, 94);
+                KillTimer(self.hwnd, wave::TIMER);
                 self.spin_active = false;
                 self.coverflow_anim = None;
+                self.wave_active = false;
+                self.wave.clear();
+                if let Some(m) = &self.meter {
+                    m.set_active(false);
+                }
                 self.anim_clock = None;
                 self.frame_queued = false;
                 if self.backend.is_some() {
@@ -389,20 +422,9 @@ impl State {
                 } else {
                     self.send(serde_json::json!({"action":"previous"}));
                 }
-                if self.config.design == "coverflow" {
-                    let current_shift = self
-                        .coverflow_anim
-                        .filter(|a| !a.finished())
-                        .map_or(0., |a| a.remaining());
-                    self.coverflow_anim = Some(coverflow::Transition {
-                        offset: (current_shift - 1.0).clamp(-3., 3.),
-                        started: Instant::now(),
-                    });
-                    if self.anim_clock.is_none() {
-                        self.anim_clock = Some(crate::motion::FrameClock::start());
-                    }
-                    SetTimer(self.hwnd, 94, crate::motion::frame_interval_ms(), None);
-                }
+                // Cards flow once the player reports the new track (see
+                // accept_playback); animating now would move the old data.
+                self.skip_hint = Some((-1, Instant::now()));
                 if IsWindowVisible(self.hwnd) != 0 {
                     SetTimer(self.hwnd, 91, 16, None);
                 }
@@ -415,20 +437,9 @@ impl State {
                 } else {
                     self.send(serde_json::json!({"action":"next"}));
                 }
-                if self.config.design == "coverflow" {
-                    let current_shift = self
-                        .coverflow_anim
-                        .filter(|a| !a.finished())
-                        .map_or(0., |a| a.remaining());
-                    self.coverflow_anim = Some(coverflow::Transition {
-                        offset: (current_shift + 1.0).clamp(-3., 3.),
-                        started: Instant::now(),
-                    });
-                    if self.anim_clock.is_none() {
-                        self.anim_clock = Some(crate::motion::FrameClock::start());
-                    }
-                    SetTimer(self.hwnd, 94, crate::motion::frame_interval_ms(), None);
-                }
+                // Cards flow once the player reports the new track (see
+                // accept_playback); animating now would move the old data.
+                self.skip_hint = Some((1, Instant::now()));
                 if IsWindowVisible(self.hwnd) != 0 {
                     SetTimer(self.hwnd, 91, 16, None);
                 }
@@ -564,10 +575,7 @@ impl State {
             if let Some(smtc_state) = self.latest_smtc.clone().filter(|s| s.has_session && s.available)
             {
                 if !self.smtc_active {
-                    crate::logger::info(
-                        "music",
-                        format!("SMTC media active: {} - {} ({})", smtc_state.title, smtc_state.artist, smtc_state.source_app),
-                    );
+                    crate::logger::info("music", "SMTC media session active");
                 }
                 self.accept_smtc(&smtc_state);
                 if unsafe { IsWindowVisible(self.hwnd) != 0 } {
@@ -645,6 +653,48 @@ impl State {
             self.last_cover = Some(url.clone());
         }
         self.remember_view();
+    }
+    fn wave_pixels(&self, band: [f32; 4]) -> [i32; 4] {
+        [
+            (band[0] * self.dpi).floor() as i32 - 2,
+            (band[1] * self.dpi).floor() as i32 - 2,
+            (band[2] * self.dpi).ceil() as i32 + 2,
+            (band[3] * self.dpi).ceil() as i32 + 2,
+        ]
+    }
+    unsafe fn draw_wave(&self, frame: &Buffer, band: [f32; 4]) {
+        let batch = render::AlphaBatch::new(frame.dc, self.dpi);
+        let c = Canvas::new(frame.dc, self.dpi);
+        for (bar, fade) in self.wave.bars(band) {
+            c.round(bar, 1.5, self.ink, (150. * fade).round() as u8, false, false);
+        }
+        drop(c);
+        drop(batch);
+    }
+    /// Wave-only update: restores the strip from the last frame, draws the
+    /// new bars and uploads, instead of recomposing the whole widget. Falls
+    /// back (false) when a full paint is due anyway.
+    unsafe fn present_wave(&mut self) -> bool {
+        use windows_sys::Win32::Graphics::Gdi::GetUpdateRect;
+        if self.moving || self.resizing || self.frame_queued || GetUpdateRect(self.hwnd, null_mut(), 0) != 0 {
+            return false;
+        }
+        let (Some(band), Some(base)) = (self.wave_band, self.wave_base.as_ref()) else {
+            return false;
+        };
+        let Some(mut frame) = self.frame.take() else {
+            return false;
+        };
+        if frame.width != base.width || frame.height != base.height {
+            self.frame = Some(frame);
+            return false;
+        }
+        let [x0, y0, x1, y1] = self.wave_pixels(band);
+        frame.copy_region_from(base, x0, y0, x1, y1);
+        self.draw_wave(&frame, band);
+        frame.upload(self.hwnd);
+        self.frame = Some(frame);
+        true
     }
     unsafe fn paint(&mut self) {
         let frame_started = Instant::now();
@@ -763,6 +813,7 @@ impl State {
         }
         frame.background_alpha_for(self.hwnd, (self.config.opacity * 2.55) as u8);
         let batch = render::AlphaBatch::new(frame.dc, self.dpi);
+        self.wave_band = None;
         self.content(frame.dc, width, height);
         drop(batch);
         if !self.moving {
@@ -772,6 +823,21 @@ impl State {
                 }
                 crate::settings_ui::retain_header_backing(&mut frame, bg, self.hwnd, width);
             }
+        }
+        if let Some(band) = self.wave_band {
+            let [x0, y0, x1, y1] = self.wave_pixels(band);
+            if let Some(mut base) = self
+                .wave_base
+                .take()
+                .filter(|b| b.width == w && b.height == h)
+                .or_else(|| Buffer::plain(w, h, self.dpi))
+            {
+                base.copy_region_from(&frame, x0, y0, x1, y1);
+                self.wave_base = Some(base);
+            }
+            self.draw_wave(&frame, band);
+        } else {
+            self.wave_base = None;
         }
         frame.present_with_alpha(self.hwnd, true);
         crate::widget_interaction::sync_shadow(
@@ -802,6 +868,9 @@ impl State {
 
 pub struct Host {
     state: Box<RefCell<State>>,
+    /// Window handle, readable while State is borrowed: the dock may ask for it
+    /// from a message that arrives during this widget's own paint/show.
+    hwnd: HWND,
 }
 impl Host {
     pub unsafe fn create(
@@ -881,6 +950,12 @@ impl Host {
             spin_updated: Instant::now(),
             spin_active: false,
             coverflow_anim: None,
+            skip_hint: None,
+            wave: wave::Wave::default(),
+            meter: None,
+            wave_active: false,
+            wave_band: None,
+            wave_base: None,
             anim_clock: None,
             frame_queued: false,
             images: HashMap::new(),
@@ -920,7 +995,7 @@ impl Host {
         let hwnd = CreateWindowExW(
             crate::gpu::window_ex_style() | if inspect { 0 } else { WS_EX_TOOLWINDOW },
             class.as_ptr(),
-            wide("Lumen · YouTube Music").as_ptr(),
+            wide("Lumina Desktop Widgets · YouTube Music").as_ptr(),
             WS_POPUP | WS_THICKFRAME,
             rect.left,
             rect.top,
@@ -941,7 +1016,8 @@ impl Host {
             std::process::id(),
             state.borrow().config.design
         );
-        Ok(Self { state })
+        let hwnd = state.borrow().hwnd;
+        Ok(Self { state, hwnd })
     }
     pub unsafe fn show(&mut self) {
         let (hwnd, floating, inspect) = {
@@ -960,7 +1036,7 @@ impl Host {
         s.paint();
     }
     pub fn hwnd(&self) -> HWND {
-        self.state.borrow().hwnd
+        self.hwnd
     }
     pub fn is_visible(&self) -> bool {
         unsafe { IsWindowVisible(self.hwnd()) != 0 }
@@ -1118,6 +1194,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     InvalidateRect(hwnd, null(), 0);
                 }
             }
+            0
+        }
+        WM_TIMER if wp == wave::TIMER => {
+            s.tick_wave();
             0
         }
         WM_TIMER if wp == 94 => {
@@ -1353,6 +1433,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             drop(s);
             DefWindowProcW(hwnd, msg, wp, lp)
         }
+        crate::layouts::SAVE_POSITION => {
+            s.bounds();
+            0
+        }
         WM_EXITSIZEMOVE => {
             let s = &mut *s;
             crate::widget_interaction::exit_size_move(hwnd, &mut s.moving, &mut s.resizing);
@@ -1542,6 +1626,24 @@ mod tests {
             }
             drop(host);
             std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+    /// Regression: the dock asked for `hwnd()`/`visible()` while Music held its
+    /// State (a nested message during paint/show) → "RefCell already mutably
+    /// borrowed" inside a window procedure → process abort (0xc0000409).
+    #[test]
+    fn host_answers_the_dock_while_its_state_is_borrowed() {
+        let _ui = crate::native_ui_test_lock();
+        unsafe {
+            let _runtime = render::Runtime::start().unwrap();
+            let glass = Rc::new(RefCell::new(Glass::new(13., 1.)));
+            let host = Host::create(&test_root("reentrant-hwnd"), glass, true, true).unwrap();
+            let expected = host.state.borrow().hwnd;
+            assert!(!expected.is_null());
+            let held = host.state.borrow_mut();
+            assert_eq!(host.hwnd(), expected);
+            let _ = host.is_visible();
+            drop(held);
         }
     }
     #[test]
@@ -2161,6 +2263,12 @@ mod tests {
                             spin_updated: Instant::now(),
                             spin_active: false,
                             coverflow_anim: None,
+                            skip_hint: None,
+                            wave: wave::Wave::default(),
+                            meter: None,
+                            wave_active: false,
+                            wave_band: None,
+                            wave_base: None,
                             anim_clock: None,
                             frame_queued: false,
                             images: HashMap::new(),

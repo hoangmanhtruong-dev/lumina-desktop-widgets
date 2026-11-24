@@ -1,5 +1,6 @@
 //! Calendar shares the dock's UI thread, wallpaper source and native compositor.
 mod artwork;
+mod designs;
 mod layout;
 mod model;
 mod reference;
@@ -42,6 +43,8 @@ enum Action {
     WeekDay(usize),
     Weekly(bool),
     Month(i32),
+    /// A specific date (Poster, Timeline and Ring designs).
+    Pick(Date),
     Settings,
     Hide,
 }
@@ -90,6 +93,9 @@ struct State {
 }
 pub struct Host {
     state: Box<RefCell<State>>,
+    /// Window handle, readable while State is borrowed: the dock may ask for it
+    /// from a message that arrives during this widget's own paint/show.
+    hwnd: HWND,
 }
 pub fn should_open(root: &Path) -> bool {
     Config::load(root).map(|c| c.open).unwrap_or(false)
@@ -183,7 +189,7 @@ impl Host {
                     WS_EX_TOOLWINDOW
                 },
             class.as_ptr(),
-            wide("Lumen · Calendar").as_ptr(),
+            wide("Lumina Desktop Widgets · Calendar").as_ptr(),
             WS_POPUP,
             bounds.left,
             bounds.top,
@@ -199,7 +205,7 @@ impl Host {
         }
         // WM_NCCREATE installs our state before default title initialization.
         // Set it explicitly so window discovery/accessibility sees the name.
-        SetWindowTextW(hwnd, wide("Lumen · Calendar").as_ptr());
+        SetWindowTextW(hwnd, wide("Lumina Desktop Widgets · Calendar").as_ptr());
         {
             let mut s = state.borrow_mut();
             s.hwnd = hwnd;
@@ -208,10 +214,11 @@ impl Host {
                 s.glass.borrow_mut().refresh_async(hwnd, WALLPAPER_READY);
             }
         }
-        Ok(Self { state })
+        let hwnd = state.borrow().hwnd;
+        Ok(Self { state, hwnd })
     }
     pub unsafe fn show(&mut self) {
-        let hwnd = self.state.borrow().hwnd;
+        let hwnd = self.hwnd;
         {
             let mut s = self.state.borrow_mut();
             s.config.open = true;
@@ -242,7 +249,7 @@ impl Host {
         );
     }
     pub fn hwnd(&self) -> HWND {
-        self.state.borrow().hwnd
+        self.hwnd
     }
     pub unsafe fn is_visible(&self) -> bool {
         IsWindowVisible(self.hwnd()) != 0
@@ -298,7 +305,7 @@ impl Drop for Host {
     fn drop(&mut self) {
         unsafe {
             self.state.borrow_mut().settings_host.take();
-            let hwnd = self.state.borrow().hwnd;
+            let hwnd = self.hwnd;
             if IsWindow(hwnd) != 0 {
                 DestroyWindow(hwnd);
             }
@@ -327,41 +334,42 @@ impl State {
         use crate::settings_ui::{Choice, Row};
         let c = &self.config;
         let rows = vec![
-            Row::section("Background"),
-            Row::slider(2, "Glass tint", c.tint, 0., 100., "%"),
-            Row::slider(3, "Frost strength", c.frost_strength, 0., 100., "%"),
-            Row::slider(5, "Background opacity", c.opacity, 0., 100., "%"),
-            Row::note("Background opacity lets desktop windows show through; dates stay clear."),
+            Row::section(crate::locale::tr("Background", "Nền")),
+            Row::slider(2, crate::locale::tr("Glass tint", "Sắc kính"), c.tint, 0., 100., "%"),
+            Row::slider(3, crate::locale::tr("Frost strength", "Độ mờ kính"), c.frost_strength, 0., 100., "%"),
+            Row::slider(5, crate::locale::tr("Background opacity", "Độ đậm nền"), c.opacity, 0., 100., "%"),
+            Row::note(crate::locale::tr("Background opacity lets desktop windows show through; dates stay clear.", "Độ đậm nền cho phép thấy cửa sổ phía sau; ngày tháng vẫn rõ nét.")),
             Row::choices(
                 6,
-                "Surface palette",
+                crate::locale::tr("Surface palette", "Bảng màu bề mặt"),
                 &c.palette,
                 crate::settings_ui::palette_choices(),
             ),
-            Row::section("Calendar"),
-            Row::choices(
+            Row::section(crate::locale::tr("Calendar", "Lịch")),
+            Row::templates(
                 7,
-                "Theme",
+                crate::locale::tr("Calendar template", "Mẫu lịch"),
                 &c.theme,
                 THEMES
                     .iter()
                     .map(|t| Choice::new(*t, format!("{}{}", t[..1].to_uppercase(), &t[1..]), None))
                     .collect(),
+                crate::widget_templates::Preview::Calendar,
             ),
             Row::choices(
                 8,
-                "Week starts",
+                crate::locale::tr("Week starts", "Tuần bắt đầu từ"),
                 if c.week_starts_on == 1 {
                     "monday"
                 } else {
                     "sunday"
                 },
                 vec![
-                    Choice::new("monday", "Monday", None),
-                    Choice::new("sunday", "Sunday", None),
+                    Choice::new("monday", crate::locale::tr("Monday", "Thứ Hai"), None),
+                    Choice::new("sunday", crate::locale::tr("Sunday", "Chủ Nhật"), None),
                 ],
             ),
-            Row::section("Window"),
+            Row::section(crate::locale::tr("Window", "Cửa sổ")),
         ];
         rows
     }
@@ -373,8 +381,8 @@ impl State {
         if self.settings_host.is_none() {
             match crate::settings_ui::Host::create(
                 self.hwnd,
-                "Calendar settings",
-                "Changes here apply only to Calendar.",
+                crate::locale::tr("Calendar settings", "Cài đặt Lịch"),
+                crate::locale::tr("Changes here apply only to Calendar.", "Thay đổi ở đây chỉ áp dụng cho Lịch."),
                 self.glass.clone(),
                 rows.clone(),
                 SETTINGS_CHANGED,
@@ -472,6 +480,31 @@ impl State {
         let [w, h] = self.size();
         let layout = layout::Layout::new(&self.config.theme, w, h);
         let header = crate::settings_ui::widget_header_hits(w);
+        if designs::active(&self.config.theme, w, h) {
+            let mut b = vec![
+                Button {
+                    rect: header[0].1,
+                    action: Action::Settings,
+                },
+                Button {
+                    rect: header[1].1,
+                    action: Action::Hide,
+                },
+            ];
+            b.extend(
+                designs::targets(
+                    &self.config.theme,
+                    w,
+                    h,
+                    self.cursor,
+                    self.selected,
+                    self.config.week_starts_on == 1,
+                )
+                .into_iter()
+                .map(|(rect, action)| Button { rect, action }),
+            );
+            return b;
+        }
         let mut b = vec![
             Button {
                 rect: header[0].1,
@@ -544,7 +577,29 @@ impl State {
                 let delta = if a == Action::Previous { -1 } else { 1 };
                 let [w, h] = self.size();
                 let tiny = layout::tiny(w, h);
-                if self.config.theme == "mist" && self.config.mist_weekly && !tiny {
+                let step = match self.config.theme.as_str() {
+                    _ if !designs::fits(w, h) => None,
+                    "poster" => Some((delta, 0)),
+                    "timeline" => Some((delta * 7, 0)),
+                    "year" => Some((0, delta * 12)),
+                    "ring" => Some((0, delta)),
+                    _ => None,
+                };
+                if let Some((days, months)) = step {
+                    if days != 0 {
+                        self.selected = self.selected.add_days(days);
+                    } else {
+                        self.cursor = self.cursor.month_offset(months);
+                        self.selected = Date {
+                            day: self.selected.day.min(self.cursor.days_in_month()),
+                            ..self.cursor
+                        };
+                    }
+                    self.cursor = Date {
+                        day: 1,
+                        ..self.selected
+                    };
+                } else if self.config.theme == "mist" && self.config.mist_weekly && !tiny {
                     self.selected = self.selected.add_days(delta * 7);
                     self.cursor = Date {
                         day: 1,
@@ -589,6 +644,10 @@ impl State {
                     day: 1,
                     ..self.selected
                 };
+            }
+            Action::Pick(date) => {
+                self.selected = date;
+                self.cursor = Date { day: 1, ..date };
             }
             Action::Weekly(weekly) => self.config.mist_weekly = weekly,
             Action::Month(month) => {
@@ -1190,6 +1249,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0);
             0
         }
+        crate::layouts::SAVE_POSITION => {
+            s.bounds();
+            0
+        }
         WM_KILLFOCUS => {
             s.keyboard_day = false;
             InvalidateRect(hwnd, null(), 0);
@@ -1303,6 +1366,9 @@ mod tests {
                             .filter(|b| matches!(b.action, Action::Day(_) | Action::WeekDay(_)))
                             .collect();
                         let tiny = layout::tiny(w, h);
+                        if designs::active(theme, w, h) {
+                            continue; // Own layouts: covered by designs::tests.
+                        }
                         assert_eq!(days.len(), if theme == "mist" && !tiny { 7 } else { 42 });
                         let minimum_day = if tiny {
                             [18., 12.]
@@ -1381,7 +1447,7 @@ mod tests {
             let length = GetWindowTextW(host.hwnd(), title.as_mut_ptr(), title.len() as i32);
             assert_eq!(
                 String::from_utf16_lossy(&title[..length as usize]),
-                "Lumen · Calendar"
+                "Lumina Desktop Widgets · Calendar"
             );
             // SetWindowPos synchronously enters WM_WINDOWPOSCHANGED, whose
             // default handling sends WM_SIZE back into this same state cell.
@@ -1440,6 +1506,10 @@ mod tests {
                     state.paint();
                     let frame = state.frame.as_ref().unwrap();
                     assert!(frame.snapshot().chunks_exact(4).any(|p| p[3] > 200));
+                    let [w, h] = state.size();
+                    if designs::active(&state.config.theme, w, h) {
+                        continue;
+                    }
                     assert_eq!(
                         state
                             .buttons()
@@ -1486,6 +1556,15 @@ mod tests {
     #[test]
     #[ignore = "Writes a development preview from the widget-owned render buffer"]
     fn render_calendar_preview() {
+        render_preview_sheet(&THEMES, [420, 460], "calendar-native-themes.png");
+    }
+    #[test]
+    #[ignore = "Writes a development preview of the layout designs at small sizes"]
+    fn render_small_design_preview() {
+        render_preview_sheet(&designs::DESIGNS, [280, 200], "calendar-designs-280x200.png");
+        render_preview_sheet(&designs::DESIGNS, [200, 190], "calendar-designs-200x190.png");
+    }
+    fn render_preview_sheet(themes: &[&str], size: [i32; 2], file: &str) {
         let _ui = crate::native_ui_test_lock();
         let _runtime = render::Runtime::start().unwrap();
         let root = crate::model::root();
@@ -1493,23 +1572,23 @@ mod tests {
             let glass = Rc::new(RefCell::new(Glass::new(13., 1.)));
             glass.borrow_mut().refresh();
             let host = Host::create(&root, glass, true, true).unwrap();
-            let mut sheet = image::RgbaImage::new(1260, 1380);
-            for i in 0..THEMES.len() {
+            let mut sheet = image::RgbaImage::new(size[0] as u32 * 3, size[1] as u32 * themes.len().div_ceil(3) as u32);
+            for i in 0..themes.len() {
                 let mut s = host.state.borrow_mut();
                 s.dpi = 1.;
-                s.config.size = [420, 460];
+                s.config.size = size;
                 SetWindowPos(
                     s.hwnd,
                     null_mut(),
                     80,
                     80,
-                    420,
-                    460,
+                    size[0],
+                    size[1],
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
                 s.config.opacity = 100.;
                 s.config.tint = 18.;
-                s.config.theme = THEMES[i].into();
+                s.config.theme = themes[i].into();
                 s.paint();
                 let frame = s.frame.as_ref().unwrap();
                 let mut pixels = frame.snapshot();
@@ -1528,13 +1607,13 @@ mod tests {
                 image::imageops::overlay(
                     &mut sheet,
                     &image,
-                    (i % 3) as i64 * 420,
-                    (i / 3) as i64 * 460,
+                    (i % 3) as i64 * size[0] as i64,
+                    (i / 3) as i64 * size[1] as i64,
                 );
             }
             std::fs::create_dir_all(root.join(".scratch")).unwrap();
             sheet
-                .save(root.join(".scratch/calendar-native-themes.png"))
+                .save(root.join(".scratch").join(file))
                 .unwrap();
         }
     }

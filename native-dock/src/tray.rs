@@ -102,7 +102,7 @@ fn add_red_badge(rgba: &[u8]) -> Vec<u8> {
 }
 impl Tray {
     pub unsafe fn new(hwnd: HWND, root: &Path) -> Option<Self> {
-        let rgba = image::open(root.join("resources/tray.png"))
+        let rgba = image::open(crate::model::resource_root(root).join("resources/tray.png"))
             .ok()?
             .into_rgba8();
         let image = image::imageops::resize(&rgba, 32, 32, image::imageops::FilterType::Lanczos3);
@@ -123,7 +123,7 @@ impl Tray {
         data.uCallbackMessage = MESSAGE;
         data.hIcon = icon_normal;
         data.guidItem = GUID::from_u128(0xc7c6f41d_f516_4c86_9f3e_8db41829601a);
-        let tip = crate::model::wide("Lumen");
+        let tip = crate::model::wide("Lumina Desktop Widgets");
         data.szTip[..tip.len().min(127)].copy_from_slice(&tip[..tip.len().min(127)]);
         let tray = Self {
             data,
@@ -149,7 +149,7 @@ impl Tray {
             self.icon_normal
         };
         self.data.szTip.fill(0);
-        let tip = crate::model::wide(if available { "Update available" } else { "Lumen" });
+        let tip = crate::model::wide(if available { "Update available" } else { "Lumina Desktop Widgets" });
         self.data.szTip[..tip.len().min(127)].copy_from_slice(&tip[..tip.len().min(127)]);
         Shell_NotifyIconW(NIM_MODIFY, &self.data);
     }
@@ -166,10 +166,10 @@ impl Tray {
             "Check for updates"
         };
         for (id, label) in [
-            (8, "General Settings / Widget Manager"),
+            (8, crate::locale::tr("General Settings / Widget Manager", "Cài đặt chung / Quản lý widget")),
             (11, update_label),
-            (10, "Open Log"),
-            (3, "Quit Lumen"),
+            (10, crate::locale::tr("Open Log", "Mở nhật ký")),
+            (3, crate::locale::tr("Quit Lumina Desktop Widgets", "Thoát Lumina Desktop Widgets")),
         ] {
             AppendMenuW(menu, MF_STRING, id, crate::model::wide(label).as_ptr());
         }

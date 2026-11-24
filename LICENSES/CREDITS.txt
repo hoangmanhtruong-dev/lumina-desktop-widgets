@@ -80,3 +80,15 @@ not redistributed as Lumen-owned assets. Project names identify dependencies or
 integrations and do not imply endorsement by their developers.
 
 Full dependency inventory: THIRD-PARTY-NOTICES.txt in this folder.
+
+## Weather sources
+
+- [MET Norway Locationforecast](https://api.met.no/) supplies forecasts under
+  [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Lumina groups
+  forecast points into daily ranges, maps symbols and converts units.
+- Place names for "Use my location" come from [OpenStreetMap](https://www.openstreetmap.org/copyright)
+  via the Nominatim reverse geocoder. Data (c) OpenStreetMap contributors,
+  available under the [Open Database License](https://opendatacommons.org/licenses/odbl/).
+- Coverage outlines are derived from Natural Earth 1:50m Admin 0 Countries,
+  release 5.1.2, with Vietnam and the United Kingdom extracted and coordinates
+  rounded for an offline coverage check. [Public domain terms](https://www.naturalearthdata.com/about/terms-of-use/).

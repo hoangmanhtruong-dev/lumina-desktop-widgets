@@ -279,6 +279,10 @@ impl State {
         ink: u32,
         ambient: u32,
     ) {
+        if super::designs::active(&self.config.theme, w, h) {
+            self.paint_design(dc, w, h, ink, ambient);
+            return;
+        }
         if super::layout::tiny(w, h) {
             self.paint_tiny(dc, w, h, ink, ambient);
             return;
@@ -686,7 +690,8 @@ impl State {
                 | Action::Hide
                 | Action::WeekDay(_)
                 | Action::Weekly(_)
-                | Action::Month(_) => {}
+                | Action::Month(_)
+                | Action::Pick(_) => {}
                 Action::Previous | Action::Next => {
                     if pressed {
                         c.round(button.rect, 9., ink, 58, false, false);

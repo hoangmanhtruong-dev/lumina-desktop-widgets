@@ -86,6 +86,37 @@ unsafe fn query(
     }
     Err("Display topology is changing; try again".into())
 }
+pub(crate) fn external_monitor_active() -> Result<bool, String> {
+    let (paths, _) = unsafe { query(QDC_ONLY_ACTIVE_PATHS) }?;
+    Ok(paths.iter().any(|path| {
+        path.targetInfo.targetAvailable != 0
+            && is_external_output(path.targetInfo.outputTechnology)
+    }))
+}
+
+fn is_external_output(technology: DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY) -> bool {
+    matches!(technology,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15
+        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI
+        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI
+        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SDI
+        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL
+        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_USB_TUNNEL
+        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EXTERNAL
+        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED
+    )
+}
+
+#[test]
+fn external_monitor_types_exclude_internal_and_virtual_displays() {
+    assert!(is_external_output(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI));
+    assert!(is_external_output(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_USB_TUNNEL));
+    assert!(is_external_output(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED));
+    assert!(!is_external_output(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED));
+    assert!(!is_external_output(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL));
+    assert!(!is_external_output(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL));
+}
+
 #[derive(Clone)]
 struct Link {
     path: DISPLAYCONFIG_PATH_INFO,

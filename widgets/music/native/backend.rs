@@ -14,6 +14,9 @@ pub struct Backend {
 }
 impl Backend {
     pub fn start(root: &Path) -> Result<Self, String> {
+        if crate::license::is_msix_package() {
+            return Err("The Microsoft Store edition uses Windows media sessions only.".into());
+        }
         let portable_node = root.join("runtime/node.exe");
         let script = if portable_node.is_file() {
             root.join("runtime/music-bridge.cjs")

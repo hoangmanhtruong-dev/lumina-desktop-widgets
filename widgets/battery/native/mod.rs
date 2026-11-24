@@ -28,9 +28,16 @@ use windows_sys::Win32::{
 
 const TIMER_REFRESH: usize = 1;
 const WALLPAPER_READY: u32 = WM_APP + 68;
+const CONTENT_WIDTH: f32 = 255.;
+const CONTENT_BOTTOM: f32 = 132.;
+const TIMER_SAVE_SETTINGS: usize = 99;
+const SETTINGS_CHANGED: u32 = WM_APP + 69;
 
 pub struct Host {
     state: Box<RefCell<State>>,
+    /// Window handle, readable while State is borrowed: the dock may ask for it
+    /// from a message that arrives during this widget's own paint/show.
+    hwnd: HWND,
 }
 
 struct State {
@@ -49,6 +56,7 @@ struct State {
     ink: u32,
     muted: u32,
     power: PowerState,
+    settings: Option<crate::settings_ui::Host>,
     pressed_header: Option<crate::settings_ui::HeaderAction>,
 }
 
@@ -78,7 +86,9 @@ impl Host {
         }
 
         let dpi = GetDpiForSystem() as f32 / 96.;
-        let size = config.size.map(|v| (v as f32 * dpi).round() as i32);
+        let size = std::array::from_fn::<_, 2, _>(|i| {
+            (config.size[i].max(crate::geometry::WIDGET_MIN[i]) as f32 * dpi).round() as i32
+        });
         let mut work: RECT = zeroed();
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as _, 0);
         let pos = config.position.unwrap_or([work.right - size[0] - 32, work.top + 760]);
@@ -112,6 +122,7 @@ impl Host {
             ink: 0xffffff,
             muted: 0xa0a0a0,
             power: PowerState::default(),
+            settings: None,
             pressed_header: None,
         }));
 
@@ -125,7 +136,7 @@ impl Host {
         let hwnd = CreateWindowExW(
             ex_style,
             class.as_ptr(),
-            wide("LuminaDock · Battery & Power").as_ptr(),
+            wide("Lumina Desktop Widgets · Battery & Power").as_ptr(),
             WS_POPUP,
             x,
             y,
@@ -141,7 +152,7 @@ impl Host {
             return Err(std::io::Error::last_os_error().to_string());
         }
 
-        SetWindowTextW(hwnd, wide("LuminaDock · Battery & Power").as_ptr());
+        SetWindowTextW(hwnd, wide("Lumina Desktop Widgets · Battery & Power").as_ptr());
         {
             let mut s = state.borrow_mut();
             s.hwnd = hwnd;
@@ -151,11 +162,12 @@ impl Host {
             }
         }
 
-        Ok(Self { state })
+        let hwnd = state.borrow().hwnd;
+        Ok(Self { state, hwnd })
     }
 
     pub unsafe fn show(&mut self) {
-        let hwnd = self.state.borrow().hwnd;
+        let hwnd = self.hwnd;
         {
             let mut s = self.state.borrow_mut();
             s.config.open = true;
@@ -177,7 +189,7 @@ impl Host {
     }
 
     pub unsafe fn hide(&mut self) {
-        let hwnd = self.state.borrow().hwnd;
+        let hwnd = self.hwnd;
         KillTimer(hwnd, TIMER_REFRESH);
         ShowWindow(hwnd, SW_HIDE);
         let mut s = self.state.borrow_mut();
@@ -187,11 +199,11 @@ impl Host {
     }
 
     pub unsafe fn is_visible(&self) -> bool {
-        IsWindowVisible(self.state.borrow().hwnd) != 0
+        IsWindowVisible(self.hwnd) != 0
     }
 
     pub fn hwnd(&self) -> HWND {
-        self.state.borrow().hwnd
+        self.hwnd
     }
 
     pub unsafe fn apply_common(&mut self, opacity: Option<f32>, floating: Option<bool>) {
@@ -215,16 +227,65 @@ impl Host {
         }
     }
 
-    pub unsafe fn tick(&mut self) {
-        let mut s = self.state.borrow_mut();
-        s.power.sample();
-        if IsWindowVisible(s.hwnd) != 0 {
-            InvalidateRect(s.hwnd, null(), 0);
-        }
+    pub unsafe fn show_settings(&mut self) {
+        self.state.borrow_mut().open_settings();
     }
 }
 
 impl State {
+    unsafe fn open_settings(&mut self) {
+        let rows = crate::settings_ui::appearance_rows(
+            self.config.opacity,
+            &self.config.palette,
+            self.config.template,
+            crate::widget_templates::Preview::Power,
+            crate::locale::tr("Battery dial", "Mặt đồng hồ pin"),
+        );
+        if let Some(settings) = &mut self.settings {
+            settings.set_rows(rows);
+            settings.show();
+            return;
+        }
+        match crate::settings_ui::Host::create(
+            self.hwnd,
+            crate::locale::tr("Power Status settings", "Cài đặt Pin & Nguồn điện"),
+            crate::locale::tr("Appearance", "Giao diện"),
+            self.glass.clone(),
+            rows,
+            SETTINGS_CHANGED,
+        ) {
+            Ok(mut settings) => {
+                settings.show();
+                self.settings = Some(settings);
+            }
+            Err(error) => crate::logger::error("battery", error),
+        }
+    }
+
+    unsafe fn apply_settings(&mut self) {
+        let Some(settings) = &mut self.settings else {
+            return;
+        };
+        let changes = settings.take_changes();
+        if changes.is_empty() {
+            return;
+        }
+        let mut backdrop_changed = false;
+        for change in changes {
+            backdrop_changed |= crate::settings_ui::apply_appearance(
+                change,
+                &mut self.config.opacity,
+                &mut self.config.palette,
+                &mut self.config.template,
+            );
+        }
+        if backdrop_changed {
+            self.key.clear();
+        }
+        SetTimer(self.hwnd, TIMER_SAVE_SETTINGS, 180, None);
+        InvalidateRect(self.hwnd, null(), 0);
+    }
+
     fn dimensions(&self) -> (f32, f32) {
         unsafe {
             let mut r = zeroed();
@@ -344,8 +405,14 @@ impl State {
 
         // Content
         {
+            let scale = self.content_scale(w, h);
             let c = Canvas::new(frame.dc, self.dpi);
-            self.paint_content(&c, w, h);
+            if scale < 1. {
+                c.transform_about([0., crate::geometry::WIDGET_CONTENT_TOP], scale, 0.);
+            }
+            self.paint_content(&c, w / scale);
+        }
+        {
             crate::settings_ui::draw_widget_header(
                 frame.dc,
                 self.hwnd,
@@ -362,10 +429,16 @@ impl State {
         self.frame = Some(frame);
     }
 
-    fn paint_content(&self, c: &Canvas, w: f32, _h: f32) {
+    fn content_scale(&self, w: f32, h: f32) -> f32 {
+        self.config
+            .template
+            .scale(crate::geometry::widget_content_scale(w, h, CONTENT_WIDTH, CONTENT_BOTTOM))
+    }
+
+    fn paint_content(&self, c: &Canvas, w: f32) {
         let left = 20.;
         let right = w - 20.;
-        let mut y = 46.;
+        let mut y = crate::geometry::WIDGET_CONTENT_TOP;
 
         // Title and Status
         c.text("Power Status", [left, y, right, y + 16.], 12., true, self.ink, 0);
@@ -385,17 +458,7 @@ impl State {
             let cap_h = 32.;
             let cap_rect = [left, y, left + cap_w, y + cap_h];
 
-            // Outer capsule outline
-            c.round(cap_rect, 6., 0xffffff, 40, false, false);
-            c.round(cap_rect, 6., 0xffffff, 80, true, false);
-
-            // Positive terminal notch
-            c.round([left + cap_w, y + 9., left + cap_w + 4., y + cap_h - 9.], 2., 0xffffff, 100, false, false);
-
-            // Fill level
-            let inner_w = cap_w - 6.;
             let fill_pct = (self.power.percent as f32 / 100.).clamp(0., 1.);
-            let fill_w = (inner_w * fill_pct).max(2.);
             let fill_col = if self.power.charging {
                 0x06b6d4
             } else if self.power.percent > 20 {
@@ -403,7 +466,23 @@ impl State {
             } else {
                 0xef4444
             };
-            c.round([left + 3., y + 3., left + 3. + fill_w, y + cap_h - 3.], 4., fill_col, 230, false, false);
+            if self.config.template == crate::settings_ui::WidgetTemplate::Dashboard {
+                let (cx, cy, radius) = (left + 27., y + 17., 20.);
+                c.round([cx - radius, cy - radius, cx + radius, cy + radius], radius, 0xffffff, 60, true, false);
+                let steps = (fill_pct * 36.).round() as usize;
+                let arc: Vec<_> = (0..=steps).map(|i| {
+                    let angle = i as f32 * std::f32::consts::TAU / 36.;
+                    (cx + angle.sin() * radius, cy - angle.cos() * radius)
+                }).collect();
+                c.line(&arc, fill_col, 255, 3.);
+                c.text("⚡", [cx - 13., cy - 13., cx + 13., cy + 13.], 13., true, self.ink, 1);
+            } else {
+                c.round(cap_rect, 6., 0xffffff, 40, false, false);
+                c.round(cap_rect, 6., 0xffffff, 80, true, false);
+                c.round([left + cap_w, y + 9., left + cap_w + 4., y + cap_h - 9.], 2., 0xffffff, 100, false, false);
+                let fill_w = ((cap_w - 6.) * fill_pct).max(2.);
+                c.round([left + 3., y + 3., left + 3. + fill_w, y + cap_h - 3.], 4., fill_col, 230, false, false);
+            }
 
             // Big Percentage Text & Status label
             let text_x = left + cap_w + 16.;
@@ -497,9 +576,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_ERASEBKGND => 1,
-        WM_TIMER if wp == TIMER_REFRESH => {
-            s.power.sample();
-            if IsWindowVisible(hwnd) != 0 {
+        WM_TIMER if wp == TIMER_SAVE_SETTINGS => {
+            KillTimer(hwnd, TIMER_SAVE_SETTINGS);
+            s.save();
+            0
+        }
+        SETTINGS_CHANGED => {
+            s.apply_settings();
+            0
+        }
+        WM_TIMER if wp == TIMER_REFRESH && IsWindowVisible(hwnd) != 0 => {
+            if s.power.sample() {
                 InvalidateRect(hwnd, null(), 0);
             }
             0
@@ -558,36 +645,58 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let x = ((lp as i32) & 0xffff) as f32 / s.dpi;
                 let y = (((lp as i32) >> 16) & 0xffff) as f32 / s.dpi;
                 if s.hit_header(x, y) == Some(action) {
-                    if action == crate::settings_ui::HeaderAction::Hide {
-                        ShowWindow(hwnd, SW_HIDE);
-                        s.config.open = false;
-                        s.save();
+                    match action {
+                        crate::settings_ui::HeaderAction::Settings => s.open_settings(),
+                        crate::settings_ui::HeaderAction::Hide => {
+                            KillTimer(hwnd, TIMER_REFRESH);
+                            ShowWindow(hwnd, SW_HIDE);
+                            s.config.open = false;
+                            s.shadow = None;
+                            s.save();
+                        }
                     }
                 }
             }
+            0
+        }
+        WM_GETMINMAXINFO => {
+            let limits = &mut *(lp as *mut MINMAXINFO);
+            limits.ptMinTrackSize = POINT {
+                x: (crate::geometry::WIDGET_MIN[0] as f32 * s.dpi).ceil() as i32,
+                y: (crate::geometry::WIDGET_MIN[1] as f32 * s.dpi).ceil() as i32,
+            };
+            0
+        }
+        WM_SIZE => {
+            InvalidateRect(hwnd, null(), 0);
             0
         }
         WM_ENTERSIZEMOVE => {
             crate::widget_interaction::enter_size_move(&mut s.moving);
             0
         }
-        WM_EXITSIZEMOVE => {
-            crate::widget_interaction::exit_size_move(hwnd, &mut s.moving, &mut s.resizing);
+        WM_EXITSIZEMOVE | crate::layouts::SAVE_POSITION => {
+            if msg == WM_EXITSIZEMOVE {
+                crate::widget_interaction::exit_size_move(hwnd, &mut s.moving, &mut s.resizing);
+            }
             let mut r = zeroed();
             GetWindowRect(hwnd, &mut r);
             s.config.position = Some([r.left, r.top]);
+            let (w, h) = s.dimensions();
+            s.config.size = [w.round() as i32, h.round() as i32];
             s.save();
             s.key.clear();
             InvalidateRect(hwnd, null(), 0);
             0
         }
-        WM_WINDOWPOSCHANGING | WM_WINDOWPOSCHANGED => {
+        WM_WINDOWPOSCHANGED => {
             crate::widget_interaction::on_window_pos_changed(
                 &*(lp as *const WINDOWPOS),
                 s.resizing,
                 &mut s.shadow,
                 GetDpiForWindow(hwnd) as f32 / 96.,
             );
+            drop(s_guard);
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_DPICHANGED => {
@@ -596,6 +705,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             InvalidateRect(hwnd, null(), 0);
             0
         }
-        _ => DefWindowProcW(hwnd, msg, wp, lp),
+        _ => {
+            // Default caption handling runs a nested move/resize message loop.
+            drop(s_guard);
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
     }
 }

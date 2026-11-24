@@ -210,7 +210,7 @@ impl App {
                             false,
                         );
                         push(
-                            "Remove from Lumen",
+                            "Remove from Lumina Desktop Widgets",
                             Action::Remove(id.clone()),
                             5,
                             true,

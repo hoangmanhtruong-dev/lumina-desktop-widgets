@@ -471,33 +471,8 @@ impl Dock {
         result
     }
     pub fn save(&self, root: &Path) -> Result<(), String> {
-        let dir = root.join("config");
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let destination = dir.join("native-dock.json");
-        let temporary = dir.join("native-dock.json.tmp");
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        {
-            use std::io::Write;
-            let mut file = fs::File::create(&temporary).map_err(|e| e.to_string())?;
-            file.write_all(&bytes)
-                .and_then(|_| file.sync_all())
-                .map_err(|e| e.to_string())?;
-        }
-        // Both paths are owned UTF-16 buffers, valid for the duration of this call.
-        unsafe {
-            use windows_sys::Win32::Storage::FileSystem::{
-                MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-            };
-            if MoveFileExW(
-                wide(temporary.as_os_str()).as_ptr(),
-                wide(destination.as_os_str()).as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            ) == 0
-            {
-                return Err(std::io::Error::last_os_error().to_string());
-            }
-        }
-        Ok(())
+        write_config(&root.join("config/native-dock.json"), &bytes).map_err(|e| e.to_string())
     }
     pub fn commit_drag(&mut self, order: &[String], moved: &str, group: Option<&str>) -> bool {
         let (pinned, catalog): (Vec<_>, Vec<_>) = std::mem::take(&mut self.items)
@@ -551,11 +526,86 @@ impl Dock {
         true
     }
 }
+pub(crate) fn write_config(destination: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let _timing = crate::ui_diagnostics::span(crate::ui_diagnostics::Operation::SaveConfig, 0);
+    use std::io::Write;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    if let Some(dir) = destination.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let serial = NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporary = destination.with_extension(format!("json.{}.{serial}.tmp", std::process::id()));
+    let mut file = fs::File::create_new(&temporary)?;
+    let result = (|| {
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        written?;
+        // The UTF-16 buffers live for the duration of the call.
+        let moved = unsafe {
+            MoveFileExW(
+                wide(temporary.as_os_str()).as_ptr(),
+                wide(destination.as_os_str()).as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if moved == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
 pub fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     text.as_ref().encode_wide().chain(Some(0)).collect()
 }
+pub fn package_family() -> Option<&'static str> {
+    use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackageFamilyName;
+
+    static FAMILY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    FAMILY.get_or_init(|| {
+        let mut chars = [0u16; 256];
+        let mut length = chars.len() as u32;
+        let result = unsafe { GetCurrentPackageFamilyName(&mut length, chars.as_mut_ptr()) };
+        if result == 0 && length > 1 {
+            Some(String::from_utf16_lossy(&chars[..length as usize - 1]))
+        } else {
+            None
+        }
+    }).as_deref()
+}
+
+fn package_data_root(local_app_data: &Path, family: &str) -> PathBuf {
+    local_app_data.join("Packages").join(family).join("LocalState")
+}
+
+pub fn resource_root(data_root: &Path) -> PathBuf {
+    if package_family().is_some() {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(parent) = exe.parent() {
+                return parent.into();
+            }
+        }
+    }
+    data_root.into()
+}
+
 pub fn root() -> PathBuf {
+    if let Some(family) = package_family() {
+        let local = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("AppData/Local")))
+            .unwrap_or_else(std::env::temp_dir);
+        return package_data_root(&local, family);
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
             if parent.join("lumen-portable.json").is_file() { return parent.into(); }
@@ -582,6 +632,13 @@ mod tests {
         fs::create_dir_all(path.join("config")).unwrap();
         path
     }
+    #[test]
+    fn packaged_data_uses_package_local_state() {
+        let family = "MTDStudio.LuminaDesktopWidgets_27k0mmmjqfnmj";
+        let root = package_data_root(Path::new("local-app-data"), family);
+        assert_eq!(root, Path::new("local-app-data").join("Packages").join(family).join("LocalState"));
+    }
+
     #[test]
     fn imports_without_writing_electron_state_and_saves_independently() {
         let root = temp();

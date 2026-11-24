@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { fileURLToPath } from 'node:url'
+import { buildRuntimeIcons } from './generate-assets.mjs'
 import { findWindowsSdkTool, stageMsix } from './package-msix.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -24,9 +25,13 @@ test('AppxManifest.xml Desktop Bridge schema and FullTrust configuration', () =>
   assert.ok(fs.existsSync(manifestPath), 'packaging/AppxManifest.xml must exist')
 
   const xml = fs.readFileSync(manifestPath, 'utf8')
-  assert.match(xml, /<Identity\s+Name="LuminaDock"/, 'Identity Name must be LuminaDock')
+  assert.match(xml, /<Identity\s+Name="MTDStudio\.LuminaDesktopWidgets"/, 'Identity Name must match Partner Center')
+  assert.ok(xml.includes('Publisher="CN=F6CFEAEE-C755-4C7E-BDC5-FD89DA169656"'))
+  assert.ok(xml.includes('<PublisherDisplayName>MTD Studio</PublisherDisplayName>'))
+  assert.ok(xml.includes('DisplayName="Lumina Desktop Widgets"'))
+  assert.ok(xml.includes('<DeviceCapability Name="location" />'))
   assert.match(xml, /ProcessorArchitecture="x64"/, 'Must target x64')
-  assert.match(xml, /Version="0\.1\.6\.0"/, 'Version must match Cargo.toml 0.1.6')
+  assert.match(xml, /Version="0\.2\.2\.0"/, 'Version must match Cargo.toml 0.2.2')
   assert.match(xml, /<rescap:Capability\s+Name="runFullTrust"\s*\/>/, 'Must declare runFullTrust restricted capability')
   assert.match(xml, /Executable="lumen\.exe"/, 'Executable must be lumen.exe')
   assert.match(xml, /EntryPoint="Windows\.FullTrustApplication"/, 'EntryPoint must be Windows.FullTrustApplication')
@@ -71,10 +76,16 @@ test('Store assets exist, have valid PNG signatures and correct dimensions', () 
   }
 })
 
+test('Runtime icon files use the same artwork generator as the Store logos', () => {
+  const runtime = buildRuntimeIcons()
+  assert.deepEqual(fs.readFileSync(path.join(root, 'resources', 'tray.png')), runtime.tray)
+  assert.deepEqual(fs.readFileSync(path.join(root, 'resources', 'lumen.ico')), runtime.executable)
+})
+
 test('MSIX staging generates complete package tree without PowerShell', () => {
   const tempStaging = path.join(os.tmpdir(), `lumen-msix-test-${Date.now()}`)
   try {
-    stageMsix(root, tempStaging)
+    stageMsix(root, tempStaging, { stageOnly: true })
 
     assert.ok(fs.existsSync(path.join(tempStaging, 'AppxManifest.xml')), 'AppxManifest.xml must be staged')
     assert.ok(fs.existsSync(path.join(tempStaging, 'assets', 'StoreLogo.png')), 'StoreLogo.png must be staged')
@@ -84,8 +95,12 @@ test('MSIX staging generates complete package tree without PowerShell', () => {
     assert.ok(fs.existsSync(path.join(tempStaging, 'assets', 'SplashScreen.png')), 'SplashScreen.png must be staged')
     assert.ok(fs.existsSync(path.join(tempStaging, 'resources')), 'resources must be staged')
     assert.ok(!fs.existsSync(path.join(tempStaging, 'resources', 'AppxManifest.xml')), 'AppxManifest.xml should not be duplicated inside resources/')
+    assert.ok(fs.existsSync(path.join(tempStaging, 'docs', 'PRIVACY.txt')))
+    assert.ok(fs.existsSync(path.join(tempStaging, 'widgets', 'weather', 'widget.json')))
+    assert.ok(!fs.existsSync(path.join(tempStaging, 'runtime', 'music-bridge.cjs')))
+    assert.ok(fs.existsSync(path.join(tempStaging, 'LICENSES', 'THIRD-PARTY-NOTICES.txt')))
     assert.ok(fs.existsSync(path.join(tempStaging, 'widgets')), 'widgets must be staged')
-    for (const w of ['calendar', 'clock', 'controls', 'launcher', 'music', 'notes']) {
+    for (const w of ['battery', 'calendar', 'clock', 'clock-two', 'controls', 'launcher', 'music', 'notes', 'pomodoro', 'sysmon']) {
       assert.ok(fs.existsSync(path.join(tempStaging, 'widgets', w, 'widget.json')), `widget.json for ${w} must be staged`)
     }
   } finally {
@@ -93,17 +108,33 @@ test('MSIX staging generates complete package tree without PowerShell', () => {
   }
 })
 
-test('MSIX staging validates binary presence when stageOnly is false', () => {
-  const dummyRoot = path.join(os.tmpdir(), `lumen-dummy-${Date.now()}`)
-  const dummyStaging = path.join(os.tmpdir(), `lumen-dummy-staging-${Date.now()}`)
-  fs.mkdirSync(path.join(dummyRoot, 'packaging'), { recursive: true })
-  fs.copyFileSync(path.join(root, 'packaging', 'AppxManifest.xml'), path.join(dummyRoot, 'packaging', 'AppxManifest.xml'))
+test('MSIX staging rejects ordinary binaries and stages only the Store release', (t) => {
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'lumen-msix-binary-'))
+  t.after(() => fs.rmSync(fixture, { recursive: true, force: true }))
+  const dummyRoot = path.join(fixture, 'source')
+  const staging = path.join(fixture, 'staging')
+  for (const file of ['packaging/AppxManifest.xml', 'LICENSE.txt', 'docs/PRIVACY.txt']) {
+    const destination = path.join(dummyRoot, file)
+    fs.mkdirSync(path.dirname(destination), { recursive: true })
+    fs.copyFileSync(path.join(root, file), destination)
+  }
+  fs.mkdirSync(path.join(dummyRoot, 'LICENSES'))
 
-  assert.throws(
-    () => stageMsix(dummyRoot, dummyStaging, { stageOnly: false }),
-    /Cannot package MSIX: lumen\.exe not found/
-  )
+  for (const profile of ['release', 'debug']) {
+    const binary = path.join(dummyRoot, 'native-dock', 'target', profile, 'lumen.exe')
+    fs.mkdirSync(path.dirname(binary), { recursive: true })
+    fs.writeFileSync(binary, profile)
+  }
 
-  fs.rmSync(dummyRoot, { recursive: true, force: true })
-  fs.rmSync(dummyStaging, { recursive: true, force: true })
+  assert.throws(() => stageMsix(dummyRoot, staging), /Store release lumen\.exe not found/)
+  assert.ok(!fs.existsSync(staging))
+  stageMsix(dummyRoot, staging, { stageOnly: true })
+  assert.ok(fs.existsSync(path.join(staging, 'AppxManifest.xml')))
+  assert.ok(!fs.existsSync(path.join(staging, 'lumen.exe')))
+
+  const storeExe = path.join(dummyRoot, 'native-dock', 'target', 'store-build', 'release', 'lumen.exe')
+  fs.mkdirSync(path.dirname(storeExe), { recursive: true })
+  fs.writeFileSync(storeExe, 'store release')
+  stageMsix(dummyRoot, staging)
+  assert.equal(fs.readFileSync(path.join(staging, 'lumen.exe'), 'utf8'), 'store release')
 })

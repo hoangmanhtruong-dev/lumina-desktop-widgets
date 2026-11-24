@@ -12,8 +12,14 @@ pub enum Kind {
     Microphone,
     MicVolume,
     MicMute,
+    /// Now Playing: the current Windows media session.
+    Media,
+    /// Built-in display brightness (laptop panels, through WMI).
+    Brightness,
 }
-pub const KINDS: [Kind; 9] = [
+pub const KINDS: [Kind; 11] = [
+    Kind::Media,
+    Kind::Brightness,
     Kind::Volume,
     Kind::Audio,
     Kind::Mute,
@@ -33,6 +39,8 @@ impl Kind {
             Self::Microphone | Self::MicVolume | Self::MicMute => 2,
             Self::Display | Self::Source => 4,
             Self::Hdr => 5,
+            Self::Media => 6,
+            Self::Brightness => 7,
         }
     }
     pub fn name(self) -> &'static str {
@@ -46,6 +54,8 @@ impl Kind {
             Self::Microphone => "Microphone",
             Self::MicVolume => "Microphone volume",
             Self::MicMute => "Microphone mute",
+            Self::Media => "Now playing",
+            Self::Brightness => "Brightness",
         }
     }
     pub fn is_group(self) -> bool {
@@ -54,11 +64,17 @@ impl Kind {
             Self::Audio | Self::Microphone | Self::Display | Self::Source
         )
     }
+    /// Slider cards: output and microphone volume, and display brightness.
     pub fn is_volume(self) -> bool {
-        matches!(self, Self::Volume | Self::MicVolume)
+        matches!(self, Self::Volume | Self::MicVolume | Self::Brightness)
     }
     pub fn is_input(self) -> bool {
         matches!(self, Self::Microphone | Self::MicVolume | Self::MicMute)
+    }
+    /// Cards no longer offered: output switching lives on the Volume card and the
+    /// microphone cards were removed. Old configs still parse; these entries are dropped.
+    pub fn retired(self) -> bool {
+        matches!(self, Self::Audio | Self::Microphone | Self::MicVolume | Self::MicMute)
     }
 }
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -84,6 +100,13 @@ pub struct Config {
     pub frost_strength: f32,
     pub floating: bool,
     pub controls: Vec<Control>,
+    /// Set once the Displays card was swapped for Now Playing (one-time migration).
+    /// Missing in older files, where it must read as `false`.
+    #[serde(default)]
+    pub now_playing: bool,
+    /// Set once the Brightness card was added (one-time; hidden on screens without support).
+    #[serde(default)]
+    pub brightness_card: bool,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -100,7 +123,9 @@ impl Default for Config {
             blur: 10.,
             frost_strength: 100.,
             floating: false,
-            controls: [Kind::Volume, Kind::Audio]
+            now_playing: true,
+            brightness_card: true,
+            controls: [Kind::Volume, Kind::Brightness, Kind::Media]
                 .into_iter()
                 .enumerate()
                 .map(|(i, kind)| Control {
@@ -155,6 +180,8 @@ impl Config {
                 && v.target.len() <= 1024
                 && v.label.len() <= 256
         });
+        c.migrate_now_playing();
+        c.migrate_brightness();
         c.normalize_groups();
         c.controls.truncate(40);
         Ok(c)
@@ -168,6 +195,8 @@ impl Config {
                 if let Some(value) = p.get("controls") {
                     if let Ok(controls) = serde_json::from_value(value.clone()) {
                         c.controls = controls;
+                        c.now_playing = false;
+                        c.brightness_card = false;
                     }
                 }
                 if let (Some(w), Some(h)) =
@@ -222,9 +251,54 @@ impl Config {
         }
         Ok(())
     }
+    /// One-time swap of the Displays card for Now Playing (Displays can be
+    /// added back from the manager).
+    /// One-time addition of the Brightness card after Volume (it only shows on
+    /// built-in panels that support it).
+    fn migrate_brightness(&mut self) {
+        if self.brightness_card {
+            return;
+        }
+        self.brightness_card = true;
+        if self.controls.iter().any(|c| c.kind == Kind::Brightness) {
+            return;
+        }
+        let at = self.controls.iter().position(|c| c.kind == Kind::Volume).map_or(0, |i| i + 1);
+        self.controls.insert(
+            at,
+            Control {
+                id: "brightness".into(),
+                kind: Kind::Brightness,
+                target: String::new(),
+                label: Kind::Brightness.name().into(),
+            },
+        );
+    }
+    fn migrate_now_playing(&mut self) {
+        if self.now_playing {
+            return;
+        }
+        self.now_playing = true;
+        if self.controls.iter().any(|c| c.kind == Kind::Media) {
+            return;
+        }
+        let media = Control {
+            id: "now-playing".into(),
+            kind: Kind::Media,
+            target: String::new(),
+            label: Kind::Media.name().into(),
+        };
+        match self.controls.iter().position(|c| c.kind == Kind::Display) {
+            Some(i) => self.controls[i] = media,
+            None => self.controls.push(media),
+        }
+    }
     pub fn normalize_groups(&mut self) {
         let mut seen = HashSet::new();
         self.controls.retain_mut(|c| {
+            if c.kind.retired() {
+                return false;
+            }
             if c.kind == Kind::Mute {
                 c.kind = Kind::Volume;
                 c.label = "Volume".into();
@@ -233,7 +307,7 @@ impl Config {
                 c.kind = Kind::MicVolume;
                 c.label = "Microphone volume".into();
             }
-            if c.kind.is_volume() {
+            if c.kind.is_volume() || c.kind == Kind::Media {
                 return seen.insert(c.kind);
             }
             if c.kind.is_group() && c.kind != Kind::Source {
@@ -251,12 +325,15 @@ impl Config {
         });
     }
     pub fn add(&mut self, kind: Kind, target: String, label: String) {
+        if kind.retired() {
+            return;
+        }
         let kind = match kind {
             Kind::Mute => Kind::Volume,
             Kind::MicMute => Kind::MicVolume,
             _ => kind,
         };
-        if kind.is_volume() && self.controls.iter().any(|c| c.kind == kind) {
+        if (kind.is_volume() || kind == Kind::Media) && self.controls.iter().any(|c| c.kind == kind) {
             return;
         }
         let target = if kind.is_group() && kind != Kind::Source {
@@ -291,13 +368,15 @@ pub struct Tile {
     pub index: usize,
     pub rect: [f32; 4],
 }
-pub const GROUP_NAMES: [&str; 6] = [
+pub const GROUP_NAMES: [&str; 8] = [
     "Audio controls",
     "Audio outputs",
     "Microphone controls",
     "Microphone inputs",
     "Displays",
     "HDR",
+    "Now playing",
+    "Brightness",
 ];
 pub fn manager_layout(
     controls: &[Control],
@@ -334,23 +413,28 @@ pub fn manager_layout(
 }
 #[cfg(test)]
 pub fn layout(controls: &[Control], w: f32, h: f32, scroll: f32) -> (Vec<Tile>, f32, bool) {
-    layout_devices(controls, w, h, scroll, [2, 2, 2])
+    layout_devices(controls, w, h, scroll, [2, 2, 2, 1])
 }
 pub fn layout_devices(
     controls: &[Control],
     w: f32,
     h: f32,
     scroll: f32,
-    counts: [usize; 3],
+    counts: [usize; 4],
 ) -> (Vec<Tile>, f32, bool) {
     layout_devices_for_design(controls, w, h, scroll, counts, "lumen")
 }
+pub(super) fn compact_device_width(w: f32) -> f32 {
+    (w - 60.).clamp(100., 176.)
+}
+
 pub fn layout_devices_for_design(
     controls: &[Control],
     w: f32,
     h: f32,
     scroll: f32,
-    counts: [usize; 3],
+    // Device counts (outputs, inputs, displays) and whether media is playing (0/1).
+    counts: [usize; 4],
     design: &str,
 ) -> (Vec<Tile>, f32, bool) {
     let (top, pad, gap) = (60., 18., 10.);
@@ -376,18 +460,20 @@ pub fn layout_devices_for_design(
             (h - top - pad).clamp(32., 72.)
         };
         for (index, c) in controls.iter().enumerate() {
-            let width = if android_compact {
+            let width = if c.kind == Kind::Media {
+                (w - 36.).min(260.)
+            } else if android_compact {
                 if c.kind.is_volume() {
                     160.
                 } else {
                     height
                 }
             } else if c.kind.is_group() {
-                24. + 176. * count(c) as f32
+                24. + compact_device_width(w) * count(c) as f32
             } else if c.kind.is_volume() {
-                184.
+                (w - 36.).min(184.)
             } else {
-                132.
+                (w - 36.).min(132.)
             };
             tiles.push(Tile {
                 index,
@@ -425,7 +511,9 @@ pub fn layout_devices_for_design(
     };
     let mut col = 0;
     for (index, c) in controls.iter().enumerate() {
-        let span = if android_compact {
+        let span = if c.kind == Kind::Media {
+            cols
+        } else if android_compact {
             if c.kind.is_volume() { cols } else { 1 }
         } else if c.kind.is_group() || c.kind.is_volume() {
             cols
@@ -436,7 +524,14 @@ pub fn layout_devices_for_design(
             flush_row(&mut row, &mut y, &mut tiles);
             col = 0;
         }
-        let height = if android_compact {
+        let playing = counts[3] > 0;
+        let height = if c.kind == Kind::Media {
+            match (playing, android_compact) {
+                (false, _) => 56.,
+                (true, true) => 112.,
+                (true, false) => 132.,
+            }
+        } else if android_compact {
             if c.kind.is_volume() { 64. } else { 86. }
         } else if c.kind.is_group() {
             36. + 34. * count(c) as f32
@@ -458,23 +553,40 @@ pub fn layout_devices_for_design(
 mod tests {
     use super::*;
     #[test]
-    fn legacy_device_buttons_merge_into_one_group_at_the_first_position() {
+    fn retired_audio_and_microphone_cards_are_dropped_and_cannot_return() {
         let mut c = Config::default();
-        c.controls.push(Control {
-            id: "pinned".into(),
-            kind: Kind::Audio,
-            target: "speaker".into(),
-            label: "Speaker".into(),
-        });
-        c.normalize_groups();
         assert_eq!(
-            c.controls.iter().filter(|c| c.kind == Kind::Audio).count(),
-            1
+            c.controls.iter().map(|c| c.kind).collect::<Vec<_>>(),
+            [Kind::Volume, Kind::Brightness, Kind::Media],
+            "defaults to Volume, Brightness and Now Playing"
         );
-        assert_eq!(c.controls[1].id, "control-1");
-        assert!(c.controls[1].target.is_empty());
-        let (tiles, _, _) = layout_devices(&c.controls, 520., 420., 0., [4, 2, 2]);
-        assert_eq!(tiles[1].rect[3] - tiles[1].rect[1], 172.);
+        for (id, kind) in [
+            ("pinned", Kind::Audio),
+            ("mic", Kind::Microphone),
+            ("micvol", Kind::MicVolume),
+            ("micmute", Kind::MicMute),
+            ("displays", Kind::Display),
+        ] {
+            c.controls.push(Control {
+                id: id.into(),
+                kind,
+                target: String::new(),
+                label: kind.name().into(),
+            });
+        }
+        c.normalize_groups();
+        let kinds: Vec<_> = c.controls.iter().map(|c| c.kind).collect();
+        assert_eq!(kinds, [Kind::Volume, Kind::Brightness, Kind::Media, Kind::Display]);
+        for kind in [Kind::Audio, Kind::Microphone, Kind::MicVolume, Kind::MicMute] {
+            c.add(kind, String::new(), kind.name().into());
+        }
+        assert_eq!(c.controls.len(), 4);
+        // Display groups keep their device-count based height; idle Now Playing is a 56 px strip.
+        let (tiles, _, _) = layout_devices(&c.controls, 520., 420., 0., [4, 2, 2, 0]);
+        assert_eq!(tiles[3].rect[3] - tiles[3].rect[1], 36. + 34. * 2.);
+        assert_eq!(tiles[2].rect[3] - tiles[2].rect[1], 56.);
+        let (tiles, _, _) = layout_devices(&c.controls, 520., 420., 0., [4, 2, 2, 1]);
+        assert_eq!(tiles[2].rect[3] - tiles[2].rect[1], 132.);
     }
     #[test]
     fn layout_keeps_all_controls_inside_padded_scroll_content() {
@@ -511,10 +623,14 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("lumen-controls-model-{}", std::process::id()));
         std::fs::create_dir_all(root.join("config")).unwrap();
-        let old = r#"{"settings":{"controlCenter":{"open":true,"size":{"width":760,"height":120},"controls":[{"id":"mic","kind":"mic-volume","target":"","label":"Microphone"}]},"widgetDesign":{"controls":"soft-violet"}}}"#;
+        let old = r#"{"settings":{"controlCenter":{"open":true,"size":{"width":760,"height":120},"controls":[{"id":"mic","kind":"mic-volume","target":"","label":"Microphone"},{"id":"vol","kind":"volume","target":"","label":"Volume"}]},"widgetDesign":{"controls":"soft-violet"}}}"#;
         std::fs::write(root.join("config/state.json"), old).unwrap();
         let mut c = Config::load(&root).unwrap();
-        assert_eq!(c.controls[0].kind, Kind::MicVolume);
+        // The retired microphone card is dropped; volume survives; Brightness and Now Playing are added once.
+        assert_eq!(
+            c.controls.iter().map(|c| c.kind).collect::<Vec<_>>(),
+            [Kind::Volume, Kind::Brightness, Kind::Media]
+        );
         assert_eq!(c.size, [760, 120]);
         assert_eq!(c.design, "soft-violet");
         c.palette = "gradient:dawn".into();

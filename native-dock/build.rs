@@ -75,7 +75,37 @@ fn embed_windows_icon(widgets_root: &std::path::Path, out: &std::path::Path) {
     let rc_file = out.join("lumen.rc");
     let res_file = out.join("lumen.res");
     let escaped = ico.to_string_lossy().replace('\\', "\\\\");
-    fs::write(&rc_file, format!("1 ICON \"{escaped}\"\r\n")).unwrap();
+    let version = env!("CARGO_PKG_VERSION");
+    let version_parts = version.replace('.', ",");
+    fs::write(
+        &rc_file,
+        format!(
+            r#"1 ICON "{escaped}"
+1 VERSIONINFO
+FILEVERSION {version_parts},0
+PRODUCTVERSION {version_parts},0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Lumina Desktop Widgets"
+            VALUE "ProductName", "Lumina Desktop Widgets"
+            VALUE "FileVersion", "{version}"
+            VALUE "ProductVersion", "{version}"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+"#
+        ),
+    )
+    .unwrap();
     let status = std::process::Command::new(rc)
         .arg("/nologo")
         .arg("/fo")

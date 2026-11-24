@@ -7,7 +7,7 @@
   "accent": "#38bdf8",
   "order": 60,
   "runtime": "native",
-  "hasSettings": false,
+  "hasSettings": true,
   "surface": "desktop",
   "nativeEntry": "native/mod.rs"
 }

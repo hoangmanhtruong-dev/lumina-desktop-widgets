@@ -18,13 +18,13 @@ def main():
         (root/'config').mkdir()
         (root/'config/native-general.json').write_text(json.dumps({'version':1,'startWithWindows':False}),encoding='utf-8')
         with (root/'smoke-test.log').open('w',encoding='utf-8') as log:
-            process=subprocess.Popen([str(root/'Lumen.exe'),'--smoke-test','--clock','--calendar','--music','--notes','--controls'],cwd=root,env=env,stdout=log,stderr=subprocess.STDOUT)
+            process=subprocess.Popen([str(root/'Lumen.exe'),'--smoke-test','--smoke-layouts','--clock','--calendar','--music','--notes','--controls'],cwd=root,env=env,stdout=log,stderr=subprocess.STDOUT)
             try:code=process.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 process.kill();process.wait();raise
         output=(root/'smoke-test.log').read_text(encoding='utf-8',errors='replace')
         print(output);assert code==0
-        for item in ['native-dock-ready','native-clock-created','native-calendar-ready','native-music-ready','native-notes-ready','native-controls-ready']:
+        for item in ['native-dock-ready','native-clock-created','native-calendar-ready','native-music-ready','native-notes-ready','native-controls-ready','native-layouts-smoke-ok']:
             assert item in output,item
         node=subprocess.run([str(root/'runtime/node.exe'),'-e',"const k=require('./runtime/node_modules/koffi'); k.load('user32.dll'); console.log('Bundled Node and Koffi OK')"],cwd=root,env=env,capture_output=True,text=True,timeout=10)
         print(node.stdout,node.stderr);assert node.returncode==0

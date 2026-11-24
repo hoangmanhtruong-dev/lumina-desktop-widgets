@@ -1,6 +1,11 @@
 //! Native Control Center. Same UI thread/compositor/settings kit as the other packages.
 mod backend;
+mod live_audio;
+mod media;
+mod media_card;
+mod brightness;
 mod display_restore;
+pub(crate) use display_restore::external_monitor_active;
 mod icons;
 mod input_source;
 mod lenses;
@@ -37,11 +42,41 @@ const MANAGER_TOGGLE: u32 = WM_APP + 176;
 const MANAGER_SYNC: u32 = WM_APP + 177;
 const MANAGER_SETTINGS: u32 = WM_APP + 178;
 const WALLPAPER_READY: u32 = WM_APP + 179;
+/// Timer for the Now Playing equaliser and progress bar. They are small and
+/// slow, so they redraw at ~20 fps instead of the display's refresh rate.
+const MEDIA_TICK: usize = 4;
+const MEDIA_TICK_MS: u32 = 50;
+/// How long cards take to glide to a new layout.
+const LAYOUT_GLIDE_MS: f64 = 240.;
+/// Button cards shrink to this scale while held.
+const PRESS_SCALE: f32 = 0.965;
+/// Press feedback for a button card: eases towards [`PRESS_SCALE`] while held
+/// (instant under reduced motion). Returns (amount 0-1, still moving).
+fn press_amount(
+    motion: &mut std::collections::HashMap<String, crate::motion::Tween>,
+    key: &str,
+    held: bool,
+    now: f64,
+    instant: bool,
+) -> (f32, bool) {
+    let tween = motion.entry(format!("press:{key}")).or_default();
+    let ms = if instant { 0. } else if held { 90. } else { 170. };
+    tween.target(if held { 1. } else { 0. }, now, ms, crate::motion::EASE);
+    (tween.sample(now), tween.moving(now))
+}
+/// `hover_motion` key of the Now Playing cross-fade (previous track opacity).
+const MEDIA_FADE: &str = "media:fade";
+/// Heights up to this (DIPs) lay cards out in a single row (see `model::layout_devices_for_design`).
+const ROW_LAYOUT_MAX: f32 = 240.;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Action {
     Control(usize),
     Device(usize, usize),
     Mute(usize),
+    /// Opens the output-device list of a volume card.
+    Outputs(usize),
+    /// A button on the Now Playing card.
+    Media(usize, media_card::MediaHit),
     Slider(usize),
     Edit,
     Add,
@@ -72,6 +107,9 @@ struct Drag {
 }
 pub struct Host {
     state: Box<RefCell<State>>,
+    /// Window handle, readable while State is borrowed: the dock may ask for it
+    /// from a message that arrives during this widget's own paint/show.
+    hwnd: HWND,
 }
 struct State {
     hwnd: HWND,
@@ -112,6 +150,29 @@ struct State {
     hover_motion: std::collections::HashMap<String, crate::motion::Tween>,
     hover_epoch: Instant,
     hover_clock: Option<crate::motion::FrameClock>,
+    /// Width and design the card layout was last glided at (changes snap).
+    layout_basis: (f32, String),
+    /// A shrink of the window waits until the cards finish gliding.
+    refit: bool,
+    /// Volume control that takes arrow keys (set by clicking its slider).
+    volume_focus: Option<usize>,
+    /// Now Playing: SMTC worker, latest sessions, the track fading out, card images.
+    media: Option<media::Client>,
+    media_now: media::Snapshot,
+    media_previous: Option<media::MediaSession>,
+    media_images: media_card::Images,
+    /// The equaliser needs frames this paint (playing, motion allowed).
+    media_animating: bool,
+    /// [`MEDIA_TICK`] is running.
+    media_ticking: bool,
+    /// Equaliser drawn last in this frame: anchor and colour.
+    eq_spot: Option<(f32, f32, u32)>,
+    /// The frame under the equaliser, for redrawing only that spot.
+    eq_base: Option<Buffer>,
+    /// Last full repaint while playing (the progress bar moves slowly).
+    media_full: Instant,
+    /// Registration for built-in display brightness change notifications.
+    brightness_note: windows_sys::Win32::System::Power::HPOWERNOTIFY,
     scroll_clock: Option<crate::motion::FrameClock>,
     scroll_tick: Instant,
     frame_queued: bool,
@@ -222,6 +283,19 @@ impl Host {
             hover_motion: Default::default(),
             hover_epoch: Instant::now(),
             hover_clock: None,
+            layout_basis: (0., String::new()),
+            refit: false,
+            volume_focus: None,
+            media: None,
+            media_now: Default::default(),
+            media_previous: None,
+            media_images: Default::default(),
+            media_animating: false,
+            media_ticking: false,
+            eq_spot: None,
+            eq_base: None,
+            media_full: Instant::now(),
+            brightness_note: 0,
             scroll_clock: None,
             scroll_tick: Instant::now(),
             frame_queued: false,
@@ -245,7 +319,7 @@ impl Host {
                     WS_EX_TOOLWINDOW
                 },
             class.as_ptr(),
-            wide("Lumen · Control Center").as_ptr(),
+            wide("Lumina Desktop Widgets · Control Center").as_ptr(),
             WS_POPUP,
             bounds.left,
             bounds.top,
@@ -265,13 +339,26 @@ impl Host {
             w.attach(hwnd);
         }
         if !smoke {
+            let client = media::Client::start();
+            client.attach(hwnd);
+            state.borrow_mut().media = Some(client);
+            // Fn keys and Windows report brightness changes here (current value
+            // is also sent right after registering). DEVICE_NOTIFY_WINDOW_HANDLE = 0.
+            state.borrow_mut().brightness_note = windows_sys::Win32::System::Power::RegisterPowerSettingNotification(
+                hwnd,
+                &windows_sys::core::GUID::from_u128(brightness::BRIGHTNESS_SETTING),
+                0,
+            );
+        }
+        if !smoke {
             state.borrow().glass.borrow_mut().refresh_async(hwnd, WALLPAPER_READY);
         }
-        SetWindowTextW(hwnd, wide("Lumen · Control Center").as_ptr());
-        Ok(Self { state })
+        SetWindowTextW(hwnd, wide("Lumina Desktop Widgets · Control Center").as_ptr());
+        let hwnd = state.borrow().hwnd;
+        Ok(Self { state, hwnd })
     }
     pub fn hwnd(&self) -> HWND {
-        self.state.borrow().hwnd
+        self.hwnd
     }
     pub unsafe fn show(&mut self) {
         let hwnd = self.hwnd();
@@ -362,6 +449,10 @@ fn point(lp: LPARAM) -> POINT {
 fn rgb(r: u32, g: u32, b: u32) -> u32 {
     r | g << 8 | b << 16
 }
+/// (playing, title) of the shown media session.
+fn s_media(m: &media::Snapshot) -> Option<(bool, String)> {
+    m.current().map(|s| (s.playing, s.title.clone()))
+}
 fn clean_device_name(name: &str) -> String {
     let t = name.trim();
     if let (Some(open), Some(rest)) = (t.find(" ("), t.strip_suffix(')')) {
@@ -421,9 +512,20 @@ impl State {
             if self.slider.is_some() {
                 result.volume = self.snapshot.volume;
                 result.mic_volume = self.snapshot.mic_volume;
+                result.brightness = self.snapshot.brightness;
             }
             if self.snapshot != result {
+                let from = self.shown_volume(false);
+                let volume_changed = self.slider.is_none() && result.volume != self.snapshot.volume;
+                let bright_from = self.shown_value(Kind::Brightness);
+                let bright_changed = self.slider.is_none() && result.brightness != self.snapshot.brightness;
                 self.snapshot = result;
+                if let (true, Some(from), Some(to)) = (volume_changed, from, self.snapshot.volume) {
+                    unsafe { self.animate_volume(from, to) };
+                }
+                if let (true, Some(from), Some(to)) = (bright_changed, bright_from, self.snapshot.brightness) {
+                    unsafe { self.animate_slider(Kind::Brightness, from, to) };
+                }
                 self.sync_display_order();
                 self.candidates = self.catalog();
                 if let Some(ui) = &self.manager_window {
@@ -447,11 +549,7 @@ impl State {
     }
     fn command(&mut self, c: Control, value: f32) {
         if c.kind.is_volume() {
-            if c.kind.is_input() {
-                self.snapshot.mic_volume = Some(value);
-            } else {
-                self.snapshot.volume = Some(value);
-            }
+            self.set_slider_value(c.kind, value);
         }
         if self.pending {
             if c.kind.is_volume() {
@@ -469,7 +567,411 @@ impl State {
             }
         }
     }
+    /// Fits the window height to its cards so no empty band remains when cards
+    /// are removed or Now Playing collapses. Grid layouts only: the single-row
+    /// layout (240 px or less) and fused widget groups keep their size.
+    unsafe fn fit_height(&mut self) {
+        if self.manager || self.picker.is_some() || self.moving.is_some() || crate::fusion::fused(self.hwnd) {
+            return;
+        }
+        let [w, h] = self.size();
+        if h <= ROW_LAYOUT_MAX {
+            return;
+        }
+        let (end, row) = if self.config.design == "compact" {
+            let (items, _, row) = self.compact_tiles(w, h, 0.);
+            (items.iter().map(|t| t.rect[3]).fold(0f32, f32::max), row)
+        } else {
+            let (tiles, _, row) = self.tiles(w, h, 0.);
+            (tiles.iter().map(|t| t.rect[3]).fold(0f32, f32::max), row)
+        };
+        if row || end <= 0. {
+            return;
+        }
+        let mut info: MONITORINFO = zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), &mut info);
+        let work = (info.rcWork.bottom - info.rcWork.top) as f32 / self.dpi;
+        // Stay above the single-row threshold so fitting never flips the layout.
+        let floor = ROW_LAYOUT_MAX + 8.;
+        let target = (end + 18.).clamp(floor, work.max(floor));
+        if (target - h).abs() < 2. {
+            return;
+        }
+        if target < h && self.layout_gliding() {
+            // Shrinking now would clip cards still gliding up; refit when they land.
+            self.refit = true;
+            return;
+        }
+        let mut r: RECT = zeroed();
+        GetWindowRect(self.hwnd, &mut r);
+        SetWindowPos(
+            self.hwnd,
+            null_mut(),
+            r.left,
+            r.top,
+            r.right - r.left,
+            (target * self.dpi).round() as i32,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        self.bounds();
+    }
+    fn layout_gliding(&self) -> bool {
+        let now = self.hover_epoch.elapsed().as_secs_f64() * 1000.;
+        self.hover_motion
+            .iter()
+            .any(|(k, t)| k.starts_with("layout:") && t.moving(now))
+    }
+    /// Glides cards to their new place when the layout changes (a card added,
+    /// removed or resized, Now Playing expanding). `base` is the layout at
+    /// scroll 0; `rects` the same layout scrolled, replaced by what to draw.
+    /// Scrolling, resizing, reordering and design changes move instantly.
+    fn glide_layout(&mut self, keys: &[String], base: &[[f32; 4]], rects: &mut [[f32; 4]], w: f32) {
+        if keys.len() != base.len() || base.len() != rects.len() {
+            return;
+        }
+        let now = self.hover_epoch.elapsed().as_secs_f64() * 1000.;
+        let snap = Self::reduced_motion()
+            || self.drag.is_some()
+            || self.moving.is_some()
+            || (self.layout_basis.0 - w).abs() > 0.5
+            || self.layout_basis.1 != self.config.design;
+        if snap {
+            self.layout_basis = (w, self.config.design.clone());
+        }
+        let mut gliding = false;
+        for (i, key) in keys.iter().enumerate() {
+            for k in 0..4 {
+                let to = base[i][k];
+                let tween = self
+                    .hover_motion
+                    .entry(format!("layout:{key}:{k}"))
+                    .or_insert_with(|| crate::motion::Tween::fixed(to));
+                if snap {
+                    tween.snap(to);
+                } else {
+                    tween.target(to, now, LAYOUT_GLIDE_MS, crate::motion::MOVE);
+                }
+                gliding |= tween.moving(now);
+                rects[i][k] += tween.sample(now) - to;
+            }
+        }
+        if gliding && self.hover_clock.is_none() {
+            self.hover_clock = Some(crate::motion::FrameClock::start());
+            unsafe {
+                SetTimer(self.hwnd, 3, crate::motion::frame_interval_ms(), None);
+            }
+        }
+    }
+    /// Frame clock stopped: run a window shrink deferred by [`Self::fit_height`].
+    unsafe fn clock_stopped(&mut self) {
+        self.hover_clock = None;
+        if std::mem::take(&mut self.refit) {
+            self.fit_height();
+        }
+    }
+    /// Windows "Show animations" off, or Lumina's low-power mode.
+    fn reduced_motion() -> bool {
+        if crate::motion::low_power() {
+            return true;
+        }
+        let mut enabled: BOOL = 1;
+        unsafe {
+            SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &mut enabled as *mut _ as _, 0);
+        }
+        enabled == 0
+    }
+    /// New Now Playing state from the SMTC worker; starts the cross-fade when
+    /// the track changes.
+    unsafe fn on_media(&mut self) {
+        let Some(latest) = self.media.as_ref().and_then(|m| m.rx.try_iter().last()) else {
+            return;
+        };
+        self.apply_media(latest);
+    }
+    unsafe fn apply_media(&mut self, latest: media::Snapshot) {
+        let was_playing = self.media_now.current().is_some();
+        let old = self.media_now.current().cloned();
+        let changed_track = match (&old, latest.current()) {
+            (Some(a), Some(b)) => a.track_key() != b.track_key(),
+            _ => false,
+        };
+        self.media_now = latest;
+        if changed_track && !Self::reduced_motion() {
+            let now = self.hover_epoch.elapsed().as_secs_f64() * 1000.;
+            let mut fade = crate::motion::Tween::fixed(1.);
+            fade.target(0., now, 220., crate::motion::EASE);
+            self.hover_motion.insert(MEDIA_FADE.into(), fade);
+            self.media_previous = old;
+            if self.hover_clock.is_none() {
+                self.hover_clock = Some(crate::motion::FrameClock::start());
+                SetTimer(self.hwnd, 3, crate::motion::frame_interval_ms(), None);
+            }
+        } else if changed_track {
+            self.media_previous = None;
+        }
+        if was_playing != self.media_now.current().is_some() {
+            // Now Playing expanded or collapsed: fit the window to the cards.
+            self.fit_height();
+        }
+        if IsWindowVisible(self.hwnd) != 0 {
+            InvalidateRect(self.hwnd, null(), 0);
+        }
+    }
+    /// Track being faded out and its remaining opacity.
+    fn media_fade(&self) -> Option<(&media::MediaSession, f32)> {
+        let now = self.hover_epoch.elapsed().as_secs_f64() * 1000.;
+        let fade = self.hover_motion.get(MEDIA_FADE)?;
+        let alpha = fade.sample(now);
+        (fade.moving(now) && alpha > 0.01)
+            .then_some(())
+            .and(self.media_previous.as_ref())
+            .map(|s| (s, alpha))
+    }
+    /// Paints the Now Playing content into card `r`; registers its buttons.
+    unsafe fn draw_media(&mut self, cv: &Canvas, r: [f32; 4], index: usize, look: media_card::Look) {
+        let hit_of = |a: Option<Action>| match a {
+            Some(Action::Media(i, h)) if i == index => Some(h),
+            _ => None,
+        };
+        let state = (hit_of(self.hover), hit_of(self.pressed));
+        let still = Self::reduced_motion();
+        let phase = self.hover_epoch.elapsed().as_secs_f64() * 1000.;
+        let mut bars = None;
+        let hits = media_card::draw(
+            cv,
+            r,
+            &self.media_now,
+            if self.editing { None } else { self.media_fade() },
+            &self.media_images,
+            look,
+            state,
+            self.dpi,
+            phase,
+            still,
+            Some(&mut bars),
+        );
+        if let Some((x, base)) = bars {
+            self.eq_spot = Some((x, base, look.accent));
+        }
+        if !self.editing {
+            self.hits
+                .extend(hits.into_iter().map(|(h, rect)| (Action::Media(index, h), rect)));
+        }
+        // The equaliser and progress bar move only while something plays.
+        if !still && self.media_now.current().is_some_and(|s| s.playing) {
+            self.media_animating = true;
+            if !self.media_ticking {
+                self.media_ticking = true;
+                SetTimer(self.hwnd, MEDIA_TICK, MEDIA_TICK_MS, None);
+            }
+        }
+    }
+    fn eq_pixels(&self, x: f32, base: f32) -> [i32; 4] {
+        let r = media_card::bars_rect(x, base);
+        [
+            (r[0] * self.dpi).floor() as i32 - 1,
+            (r[1] * self.dpi).floor() as i32 - 1,
+            (r[2] * self.dpi).ceil() as i32 + 1,
+            (r[3] * self.dpi).ceil() as i32 + 1,
+        ]
+    }
+    unsafe fn draw_eq(&self, frame: &Buffer, x: f32, base: f32, color: u32) {
+        let phase = self.hover_epoch.elapsed().as_secs_f64() * 1000.;
+        let batch = render::AlphaBatch::new(frame.dc, self.dpi);
+        let cv = Canvas::new(frame.dc, self.dpi);
+        media_card::draw_bars(&cv, x, base, color, phase, false);
+        drop(cv);
+        drop(batch);
+    }
+    /// Equaliser-only update between full repaints: restores its spot from
+    /// the last frame, draws the bars at the current phase and uploads.
+    /// False when a full paint is due anyway.
+    unsafe fn present_eq(&mut self) -> bool {
+        use windows_sys::Win32::Graphics::Gdi::GetUpdateRect;
+        if self.frame_queued
+            || self.hover_clock.is_some()
+            || self.drag.is_some()
+            || self.media_full.elapsed() >= Duration::from_secs(1)
+            || GetUpdateRect(self.hwnd, null_mut(), 0) != 0
+        {
+            return false;
+        }
+        let (Some((x, base, color)), Some(saved)) = (self.eq_spot, self.eq_base.as_ref()) else {
+            return false;
+        };
+        let Some(mut frame) = self.frame.take() else {
+            return false;
+        };
+        if frame.width != saved.width || frame.height != saved.height {
+            self.frame = Some(frame);
+            return false;
+        }
+        let [x0, y0, x1, y1] = self.eq_pixels(x, base);
+        frame.copy_region_from(saved, x0, y0, x1, y1);
+        self.draw_eq(&frame, x, base, color);
+        frame.upload(self.hwnd);
+        self.frame = Some(frame);
+        true
+    }
+    /// Small chevron on a volume card that opens the output-device list.
+    fn draw_outputs_button(cv: &Canvas, b: [f32; 4], hovered: bool, pressed: bool, ink: u32) {
+        let radius = (b[3] - b[1]) / 2.;
+        if pressed {
+            cv.round(b, radius, ink, 46, false, false);
+        } else if hovered {
+            cv.round(b, radius, ink, 26, false, false);
+        }
+        let (cx, cy) = ((b[0] + b[2]) / 2., (b[1] + b[3]) / 2.);
+        cv.line(&[(cx - 5., cy - 2.5), (cx, cy + 2.5), (cx + 5., cy - 2.5)], ink, 235, 1.8);
+    }
+    /// Whether the output (or microphone, for input kinds) is muted; the slider dims.
+    fn muted_for(&self, kind: Kind) -> bool {
+        if kind == Kind::Brightness {
+            false
+        } else if kind.is_input() {
+            self.snapshot.mic_muted
+        } else {
+            self.snapshot.muted
+        }
+    }
+    /// Key of the shown-volume animation in `hover_motion` (reuses its frame clock).
+    const VOLUME_MOTION: &'static str = "volume:shown";
+    /// Key of the shown-brightness animation in `hover_motion`.
+    const BRIGHTNESS_MOTION: &'static str = "brightness:shown";
+    fn motion_key(kind: Kind) -> Option<&'static str> {
+        match kind {
+            Kind::Volume => Some(Self::VOLUME_MOTION),
+            Kind::Brightness => Some(Self::BRIGHTNESS_MOTION),
+            _ => None,
+        }
+    }
+    /// Latest known value of a slider card (volume, microphone, brightness).
+    fn slider_value(&self, kind: Kind) -> Option<f32> {
+        match kind {
+            Kind::MicVolume => self.snapshot.mic_volume,
+            Kind::Brightness => self.snapshot.brightness,
+            _ => self.snapshot.volume,
+        }
+    }
+    fn set_slider_value(&mut self, kind: Kind, value: f32) {
+        match kind {
+            Kind::MicVolume => self.snapshot.mic_volume = Some(value),
+            Kind::Brightness => self.snapshot.brightness = Some(value),
+            _ => self.snapshot.volume = Some(value),
+        }
+    }
+    /// Slider value as drawn: animating towards the latest value, or the value itself.
+    fn shown_value(&self, kind: Kind) -> Option<f32> {
+        let now = self.hover_epoch.elapsed().as_secs_f64() * 1000.;
+        match Self::motion_key(kind).and_then(|key| self.hover_motion.get(key)) {
+            Some(tween) if tween.moving(now) => Some(tween.sample(now)),
+            _ => self.slider_value(kind),
+        }
+    }
+    /// Volume as drawn (output, or microphone when `input`).
+    fn shown_volume(&self, input: bool) -> Option<f32> {
+        self.shown_value(if input { Kind::MicVolume } else { Kind::Volume })
+    }
+    /// Slides the drawn output volume from `from` to `to` over ~120 ms on the
+    /// shared 120 Hz frame clock (snaps when animations are reduced).
+    unsafe fn animate_volume(&mut self, from: f32, to: f32) {
+        self.animate_slider(Kind::Volume, from, to);
+    }
+    unsafe fn animate_slider(&mut self, kind: Kind, from: f32, to: f32) {
+        let Some(key) = Self::motion_key(kind) else {
+            InvalidateRect(self.hwnd, null(), 0);
+            return;
+        };
+        let now = self.hover_epoch.elapsed().as_secs_f64() * 1000.;
+        let mut tween = crate::motion::Tween::fixed(from);
+        if !Self::reduced_motion() && (to - from).abs() >= 0.5 {
+            tween.target(to, now, 120., crate::motion::EASE);
+        } else {
+            tween.snap(to);
+        }
+        let moving = tween.moving(now);
+        self.hover_motion.insert(key.into(), tween);
+        if moving && self.hover_clock.is_none() {
+            self.hover_clock = Some(crate::motion::FrameClock::start());
+            SetTimer(self.hwnd, 3, crate::motion::frame_interval_ms(), None);
+        }
+        InvalidateRect(self.hwnd, null(), 0);
+    }
+    /// Windows reported a new master volume/mute (keys, flyout, other apps).
+    unsafe fn on_live_volume(&mut self) {
+        if let Some((level, muted)) = self.worker.as_ref().and_then(|w| w.live.get()) {
+            self.apply_live_volume(level, muted);
+        }
+    }
+    unsafe fn apply_live_volume(&mut self, level: f32, muted: bool) {
+        let level = level.round();
+        let dragging = self.slider.is_some_and(|(i, _)| {
+            self.config.controls.get(i).is_some_and(|c| c.kind == Kind::Volume)
+        });
+        let mut changed = self.snapshot.muted != muted;
+        self.snapshot.muted = muted;
+        // While the user drags, their hand wins; the final value is sent on release.
+        if !dragging && self.snapshot.volume != Some(level) {
+            let from = self.shown_volume(false).unwrap_or(level);
+            self.snapshot.volume = Some(level);
+            self.animate_volume(from, level);
+            changed = false;
+        }
+        if changed && IsWindowVisible(self.hwnd) != 0 {
+            InvalidateRect(self.hwnd, null(), 0);
+        }
+    }
+    /// Windows reported a new built-in panel brightness (Fn keys, Action Center).
+    unsafe fn apply_live_brightness(&mut self, level: f32) {
+        let level = level.round().clamp(0., 100.);
+        let dragging = self.slider.is_some_and(|(i, _)| {
+            self.config.controls.get(i).is_some_and(|c| c.kind == Kind::Brightness)
+        });
+        if dragging || self.snapshot.brightness == Some(level) {
+            return;
+        }
+        let first = self.snapshot.brightness.is_none();
+        let from = self.shown_value(Kind::Brightness).unwrap_or(level);
+        self.snapshot.brightness = Some(level);
+        if first {
+            // The card just became available: refit to show it.
+            self.fit_height();
+        }
+        self.animate_slider(Kind::Brightness, from, level);
+    }
+    /// Steps volume control `index` by `delta` percent (wheel, arrow keys).
+    unsafe fn nudge_volume(&mut self, index: usize, delta: f32) {
+        let Some(c) = self.config.controls.get(index).cloned().filter(|c| c.kind.is_volume()) else {
+            return;
+        };
+        let kind = c.kind;
+        let Some(current) = self.slider_value(kind) else {
+            return;
+        };
+        let next = (current + delta).round().clamp(0., 100.);
+        if next == current {
+            return;
+        }
+        let from = self.shown_value(kind).unwrap_or(current);
+        self.last_volume_dispatch = Instant::now();
+        self.command(c, next);
+        self.animate_slider(kind, from, next);
+    }
+    /// Volume control under window point `p` (client pixels), if any.
+    fn volume_at(&self, p: POINT) -> Option<usize> {
+        let p = [p.x as f32 / self.dpi, p.y as f32 / self.dpi];
+        self.hits.iter().rev().find_map(|(action, r)| {
+            let index = match action {
+                Action::Slider(i) | Action::Mute(i) | Action::Control(i) => *i,
+                _ => return None,
+            };
+            (inside(*r, p) && self.config.controls.get(index).is_some_and(|c| c.kind.is_volume()))
+                .then_some(index)
+        })
+    }
     unsafe fn hide(&mut self) {
+        self.volume_focus = None;
         self.config.open = false;
         self.save();
         KillTimer(self.hwnd, 1);
@@ -525,9 +1027,9 @@ impl State {
             .find(|(_, r)| inside(*r, p) && p[1] >= 54. && p[1] < h - 12.)
             .map(|(a, _)| *a)
             .or_else(|| {
-                if inside([18., 12., 68., 42.], p) {
+                if inside([18., 11., 68., 43.], p) {
                     Some(Action::Edit)
-                } else if w >= 220. && inside([76., 12., 130., 42.], p) {
+                } else if w >= 220. && inside([76., 11., 130., 43.], p) {
                     if self.editing {
                         Some(Action::Add)
                     } else {
@@ -541,35 +1043,40 @@ impl State {
     fn settings_rows(&self) -> Vec<Row> {
         let c = &self.config;
         vec![
-            Row::section("Design"),
-            Row::choices(
+            Row::section(crate::locale::tr("Design", "Thiết kế")),
+            Row::templates(
                 7,
-                "Theme",
+                crate::locale::tr("Control Center template", "Mẫu Trung tâm điều khiển"),
                 &c.design,
                 [
-                    ("lumen", "Lumen"),
-                    ("cloud", "Vibrant"),
-                    ("soft-violet", "Soft Violet"),
-                    ("liquid-pastel", "Liquid Pastel"),
-                    ("compact", "Compact"),
+                    ("lumen", "Lumina Desktop Widgets"),
+                    ("cloud", crate::locale::tr("Vibrant", "Rực rỡ")),
+                    ("soft-violet", crate::locale::tr("Soft Violet", "Tím dịu")),
+                    ("liquid-pastel", crate::locale::tr("Liquid Pastel", "Pastel lỏng")),
+                    ("compact", crate::locale::tr("Compact", "Thu gọn")),
                 ]
                 .into_iter()
                 .map(|(k, v)| Choice::new(k, v, None))
                 .collect(),
+                crate::widget_templates::Preview::Controls,
             ),
-            Row::section("Background"),
-            Row::slider(2, "Glass tint", c.tint, 0., 100., "%"),
-            Row::slider(3, "Frost strength", c.frost_strength, 0., 100., "%"),
-            Row::slider(5, "Background opacity", c.opacity, 0., 100., "%"),
+            Row::section(crate::locale::tr("Background", "Nền")),
+            Row::slider(2, crate::locale::tr("Glass tint", "Sắc kính"), c.tint, 0., 100., "%"),
+            Row::slider(3, crate::locale::tr("Frost strength", "Độ mờ kính"), c.frost_strength, 0., 100., "%"),
+            Row::slider(5, crate::locale::tr("Background opacity", "Độ đậm nền"), c.opacity, 0., 100., "%"),
             Row::choices(
                 6,
-                "Surface palette",
+                crate::locale::tr("Surface palette", "Bảng màu bề mặt"),
                 &c.palette,
                 settings_ui::palette_choices(),
             ),
-            Row::section("Window"),
-            Row::button(9, "Edit controls"),
-            Row::note("All controls run natively. Changes apply only on release."),
+            Row::section(crate::locale::tr("Window", "Cửa sổ")),
+            Row::button(9, crate::locale::tr("Edit controls", "Chỉnh sửa điều khiển")),
+            Row::note(crate::locale::tr("All controls run natively. Changes apply only on release.", "Mọi điều khiển chạy native. Thay đổi được áp dụng khi thả chuột.")),
+            Row::note(crate::locale::tr(
+                "Now Playing follows Windows media sessions: Chrome, Edge and Cốc Cốc work out of the box (e.g. YouTube); in Firefox enable media.hardwaremediakeys.enabled.",
+                "Now Playing theo phiên phát nhạc của Windows: Chrome, Edge và Cốc Cốc hỗ trợ sẵn (ví dụ YouTube); với Firefox cần bật media.hardwaremediakeys.enabled.",
+            )),
         ]
     }
     unsafe fn open_settings(&mut self) {
@@ -577,8 +1084,8 @@ impl State {
         if self.settings.is_none() {
             match settings_ui::Host::create(
                 self.hwnd,
-                "Control Center settings",
-                "Appearance and window preferences.",
+                crate::locale::tr("Control Center settings", "Cài đặt Trung tâm điều khiển"),
+                crate::locale::tr("Appearance and window preferences.", "Giao diện và tuỳ chọn cửa sổ."),
                 self.glass.clone(),
                 rows.clone(),
                 SETTINGS,
@@ -705,7 +1212,10 @@ impl State {
             })
         };
         for kind in KINDS {
-            if matches!(kind, Kind::Mute | Kind::MicMute | Kind::Source) {
+            if matches!(kind, Kind::Mute | Kind::MicMute | Kind::Source)
+                || kind.retired()
+                || (kind == Kind::Brightness && self.snapshot.brightness.is_none())
+            {
                 continue;
             }
             if kind == Kind::Hdr {
@@ -751,27 +1261,27 @@ impl State {
             self.catalog()
         };
         let mut rows = vec![Row::section(if self.adding {
-            "Available controls"
+            crate::locale::tr("Available controls", "Điều khiển có sẵn")
         } else {
-            "Choose device"
+            crate::locale::tr("Choose device", "Chọn thiết bị")
         })];
         for (i, c) in self.candidates.iter().enumerate() {
             rows.push(Row::button(1000 + i as u32, &c.label));
         }
         if self.candidates.is_empty() {
             rows.push(Row::note(
-                "No connected devices found. Refresh after connecting a device.",
+                crate::locale::tr("No connected devices found. Refresh after connecting a device.", "Không tìm thấy thiết bị nào. Hãy làm mới sau khi kết nối thiết bị."),
             ));
         }
         self.chooser.take();
         match settings_ui::Host::create(
             self.hwnd,
             if self.adding {
-                "Add control"
+                crate::locale::tr("Add control", "Thêm điều khiển")
             } else {
-                "Choose audio device"
+                crate::locale::tr("Choose audio device", "Chọn thiết bị âm thanh")
             },
-            "Select an item below.",
+            crate::locale::tr("Select an item below.", "Chọn một mục bên dưới."),
             self.glass.clone(),
             rows,
             CHOOSE,
@@ -786,6 +1296,18 @@ impl State {
     unsafe fn activate(&mut self, a: Action) {
         match a {
             Action::Scroll(_) => {}
+            Action::Media(_, hit) => {
+                if !self.editing {
+                    if let Some(media) = &self.media {
+                        match hit {
+                            media_card::MediaHit::Previous => media.previous(),
+                            media_card::MediaHit::Toggle => media.toggle(),
+                            media_card::MediaHit::Next => media.next(),
+                            media_card::MediaHit::Switch => media.switch(),
+                        }
+                    }
+                }
+            }
             Action::Search => {
                 self.search_focus = true;
                 SetFocus(self.hwnd);
@@ -848,6 +1370,7 @@ impl State {
                         self.config.add(c.kind, c.target, c.label);
                     }
                     self.save();
+                    self.fit_height();
                     if let Some(ui) = &self.manager_window {
                         PostMessageW(ui.hwnd(), MANAGER_SYNC, 0, 0);
                     }
@@ -857,6 +1380,7 @@ impl State {
                 if i < self.config.controls.len() {
                     self.config.controls.remove(i);
                     self.save();
+                    self.fit_height();
                 }
             }
             Action::Rename(i) => {
@@ -876,6 +1400,8 @@ impl State {
                         } else {
                             return;
                         }
+                    } else if c.kind == Kind::Media {
+                        // The card body has no action; its buttons are Action::Media.
                     } else {
                         let (on, _, available) = self.info(&c);
                         if available {
@@ -886,8 +1412,17 @@ impl State {
                     }
                 }
             }
-            Action::Mute(i) => {
+            Action::Outputs(i) => {
                 if !self.editing {
+                    self.picker = Some(i);
+                    self.scroll = 0.;
+                    self.scroll_target = 0.;
+                }
+            }
+            Action::Mute(i) => {
+                // The brightness icon is not a mute button.
+                let brightness = self.config.controls.get(i).is_some_and(|c| c.kind == Kind::Brightness);
+                if !self.editing && !brightness {
                     if let Some(mut c) = self.config.controls.get(i).cloned() {
                         let mic = c.kind.is_input();
                         c.kind = if mic { Kind::MicMute } else { Kind::Mute };
@@ -916,6 +1451,10 @@ impl State {
                                     }
                                     InvalidateRect(self.hwnd, null(), 0);
                                     return;
+                                }
+                                if c.kind == Kind::Volume {
+                                    // The volume card lists outputs; picking one switches the default.
+                                    c.kind = Kind::Audio;
                                 }
                                 c.target = id.clone();
                                 let value = if c.kind == Kind::Display && *on {
@@ -949,7 +1488,7 @@ impl State {
         let mut items = vec![];
         for kind in kind_order {
             for (ci, c) in self.config.controls.iter().enumerate() {
-                if c.kind != kind {
+                if c.kind != kind || !self.shown(c) {
                     continue;
                 }
                 if c.kind.is_group() {
@@ -1023,7 +1562,13 @@ impl State {
                 if let Some(pk) = prev_kind {
                     x += if pk != item.kind { 14. } else { 8. };
                 }
-                let width = if item.kind.is_volume() { 160. } else { height };
+                let width = if item.kind == Kind::Media {
+                    (w - 2. * pad).min(240.)
+                } else if item.kind.is_volume() {
+                    (w - 2. * pad).min(160.)
+                } else {
+                    height
+                };
                 item.rect = [x - scroll, top, x + width - scroll, top + height];
                 x += width;
                 prev_kind = Some(item.kind);
@@ -1054,7 +1599,7 @@ impl State {
         let mut prev_kind: Option<Kind> = None;
         for idx in 0..items.len() {
             let kind = items[idx].kind;
-            let span = if kind.is_volume() { cols } else { 1 };
+            let span = if kind.is_volume() || kind == Kind::Media { cols } else { 1 };
             let kind_changed = prev_kind.is_some_and(|pk| pk != kind);
             if !row.is_empty() && (kind_changed || col + span > cols) {
                 flush_row(&mut row, &mut y, &mut items);
@@ -1063,7 +1608,13 @@ impl State {
                     y += 8.;
                 }
             }
-            let ih = if kind.is_volume() { 64. } else { 86. };
+            let ih = if kind == Kind::Media {
+                if self.media_now.current().is_some() { 112. } else { 56. }
+            } else if kind.is_volume() {
+                64.
+            } else {
+                86.
+            };
             row.push((idx, span, ih));
             col += span;
             prev_kind = Some(kind);
@@ -1087,9 +1638,18 @@ impl State {
         let (t, _, _) = self.tiles(w, h, self.scroll);
         t.into_iter().find(|t| t.index == index).map(|t| t.rect)
     }
+    /// Cards shown right now: Brightness is hidden on displays without support.
+    fn shown(&self, c: &Control) -> bool {
+        c.kind != Kind::Brightness || self.snapshot.brightness.is_some()
+    }
     fn tiles(&self, w: f32, h: f32, scroll: f32) -> (Vec<model::Tile>, f32, bool) {
-        model::layout_devices_for_design(
-            &self.config.controls,
+        // Lay out the visible cards, then map tiles back to config indices.
+        let visible: Vec<usize> = (0..self.config.controls.len())
+            .filter(|&i| self.shown(&self.config.controls[i]))
+            .collect();
+        let controls: Vec<Control> = visible.iter().map(|&i| self.config.controls[i].clone()).collect();
+        let (mut tiles, max, row) = model::layout_devices_for_design(
+            &controls,
             w,
             h,
             scroll,
@@ -1097,9 +1657,14 @@ impl State {
                 self.snapshot.outputs.len(),
                 self.snapshot.inputs.len(),
                 self.snapshot.displays.len(),
+                self.media_now.current().is_some() as usize,
             ],
             &self.config.design,
-        )
+        );
+        for tile in &mut tiles {
+            tile.index = visible[tile.index];
+        }
+        (tiles, max, row)
     }
     fn picker_max_scroll(&self, h: f32) -> f32 {
         let Some(idx) = self.picker else {
@@ -1236,13 +1801,13 @@ impl State {
     fn info(&self, c: &Control) -> (bool, String, bool) {
         let s = &self.snapshot;
         match c.kind {
+            Kind::Media => match s_media(&self.media_now) {
+                Some((playing, title)) => (playing, title, true),
+                None => (false, "Nothing playing".into(), true),
+            },
             Kind::Source => (false, "DDC/CI input selection".into(), true),
-            Kind::Volume | Kind::MicVolume => {
-                let value = if c.kind.is_input() {
-                    s.mic_volume
-                } else {
-                    s.volume
-                };
+            Kind::Volume | Kind::MicVolume | Kind::Brightness => {
+                let value = self.slider_value(c.kind);
                 (
                     false,
                     value
@@ -1313,6 +1878,18 @@ impl State {
     }
     unsafe fn paint(&mut self) {
         self.sync_display_order();
+        self.media_animating = false;
+        self.eq_spot = None;
+        self.media_full = Instant::now();
+        let dragged = self.slider.and_then(|(i, v)| {
+            self.config
+                .controls
+                .get(i)
+                .filter(|c| c.kind == Kind::Volume)
+                .map(|_| v)
+        });
+        self.icons
+            .set_volume(dragged.or(self.shown_volume(false)).unwrap_or(0.));
         let frame_started = Instant::now();
         let mut ps = zeroed();
         BeginPaint(self.hwnd, &mut ps);
@@ -1420,13 +1997,18 @@ impl State {
             c.widget_corner_reflection_for(self.hwnd, pane, paint_r, light);
             drop(c);
             frame.bevel_for(self.hwnd);
-            self.ink = Some(
-                crate::contrast::inks(
-                    crate::contrast::sample(frame.dc, self.dpi, [18., 54., w - 18., h - 18.]),
-                    self.ink,
-                )
-                .0,
-            );
+            let background = crate::contrast::sample(frame.dc, self.dpi, [18., 54., w - 18., h - 18.]);
+            let ink = crate::contrast::inks(background, self.ink).0;
+            self.ink = Some(ink);
+            // White text over a bright wallpaper: darken the glass until white text
+            // reaches ~4.5:1 (target background luminance 0.15, i.e. 7:1 at the mean,
+            // leaving headroom for brighter patches). Cached with the backdrop.
+            if crate::contrast::luminance(ink) > 0.5 && background > 0.15 {
+                let scrim = (1. - 0.15 / background).clamp(0., 0.45);
+                let c = Canvas::new(frame.dc, self.dpi);
+                c.round(pane, paint_r, 0x000000, (scrim * 255.).round() as u8, false, false);
+                drop(c);
+            }
             if let Some(back) = self
                 .backdrop
                 .take()
@@ -1452,6 +2034,9 @@ impl State {
         }
         let ink = self.ink.unwrap_or(0xffffff);
         let light = crate::contrast::luminance(ink) < 0.5;
+        // Light labels get a faint drop shadow for bright wallpaper patches.
+        let halo: u8 = if light { 0 } else { 80 };
+        let instant = Self::reduced_motion();
         let accent = if self.config.design == "soft-violet" {
             crate::accent::vivid(rgb(118, 86, 226))
         } else if self.config.design == "cloud" {
@@ -1464,22 +2049,52 @@ impl State {
                 self.glass.borrow().wallpaper_accent(),
             ))
         };
-        self.picker = None;
+        // Device groups show their rows inline; the overlay list is only used by
+        // the volume card's output switcher.
+        let output_picker = self
+            .picker
+            .is_some_and(|i| self.config.controls.get(i).is_some_and(|c| c.kind == Kind::Volume));
+        if !output_picker {
+            self.picker = None;
+        }
         let compact_expanded = self.config.design == "compact" && !self.manager;
-        let (_, max, _) = if compact_expanded {
+        let (base_tiles, max, _) = if compact_expanded {
             let (_, m, _) = self.compact_tiles(w, h, 0.);
             (vec![], m, false)
         } else {
             self.tiles(w, h, 0.)
         };
-        let max = if self.manager { 100000. } else { max };
+        let max = if self.manager {
+            100000.
+        } else if output_picker {
+            self.picker_max_scroll(h)
+        } else {
+            max
+        };
         self.scroll_target = self.scroll_target.clamp(0., max);
         self.scroll = self.scroll.clamp(0., max);
-        let (tiles, _, _) = if compact_expanded || self.manager {
+        // The output list replaces the cards while it is open.
+        let (mut tiles, _, _) = if compact_expanded || self.manager || output_picker {
             (vec![], 0., false)
         } else {
             self.tiles(w, h, self.scroll)
         };
+        if !tiles.is_empty() {
+            let keys: Vec<String> = tiles
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    let nth = tiles[..i].iter().filter(|o| o.index == t.index).count();
+                    format!("{}#{nth}", self.config.controls[t.index].id)
+                })
+                .collect();
+            let base: Vec<[f32; 4]> = base_tiles.iter().map(|t| t.rect).collect();
+            let mut rects: Vec<[f32; 4]> = tiles.iter().map(|t| t.rect).collect();
+            self.glide_layout(&keys, &base, &mut rects, w);
+            for (t, r) in tiles.iter_mut().zip(rects) {
+                t.rect = r;
+            }
+        }
         self.hits.clear();
         let saved = SaveDC(frame.dc);
         IntersectClipRect(
@@ -1491,8 +2106,26 @@ impl State {
         );
         let batch = render::AlphaBatch::new(frame.dc, self.dpi);
         let mut compact_groups: Vec<([f32; 4], f32)> = vec![];
-        if compact_expanded {
-            let (compact_items, _, _) = self.compact_tiles(w, h, self.scroll);
+        if compact_expanded && !output_picker {
+            let (mut compact_items, _, _) = self.compact_tiles(w, h, self.scroll);
+            {
+                let base: Vec<[f32; 4]> = self.compact_tiles(w, h, 0.).0.iter().map(|t| t.rect).collect();
+                let keys: Vec<String> = compact_items
+                    .iter()
+                    .map(|t| {
+                        format!(
+                            "{}:{}",
+                            self.config.controls[t.control_index].id,
+                            t.device_index.map_or(usize::MAX, |d| d)
+                        )
+                    })
+                    .collect();
+                let mut rects: Vec<[f32; 4]> = compact_items.iter().map(|t| t.rect).collect();
+                self.glide_layout(&keys, &base, &mut rects, w);
+                for (t, r) in compact_items.iter_mut().zip(rects) {
+                    t.rect = r;
+                }
+            }
             let minimized = h <= 240.;
             let mut i = 0;
             while i < compact_items.len() {
@@ -1570,20 +2203,44 @@ impl State {
                     [0.25, 0.1, 0.25, 1.],
                 );
                 let hover_amount = motion.sample(now);
-                if motion.moving(now) && self.hover_clock.is_none() {
+                let mut moving = motion.moving(now);
+                cv.set_text_halo(halo);
+                if !item.kind.is_volume() && item.kind != Kind::Media && !self.editing {
+                    let key = format!("compact:{}:{:?}", item.control_index, item.device_index);
+                    let held = item.available && self.pressed == Some(action);
+                    let (press, pressing) = press_amount(&mut self.hover_motion, &key, held, now, instant);
+                    moving |= pressing;
+                    if press > 0.001 {
+                        let s = 1. - (1. - PRESS_SCALE) * press;
+                        cv.transform_about([(r[0] + r[2]) / 2., (r[1] + r[3]) / 2.], s, 0.);
+                    }
+                }
+                if moving && self.hover_clock.is_none() {
                     self.hover_clock = Some(crate::motion::FrameClock::start());
                     SetTimer(self.hwnd, 3, crate::motion::frame_interval_ms(), None);
+                }
+                if item.kind == Kind::Media {
+                    let radius = ((r[3] - r[1]) / 2.).min(24.);
+                    cv.soft_shadow(r, radius, 14. + 8. * hover_amount, 4., 2.);
+                    self.button_lenses.draw(
+                        &cv,
+                        self.dpi,
+                        r,
+                        accent,
+                        lenses::ENABLED | if light { lenses::LIGHT } else { 0 },
+                    );
+                    if hover_amount > 0.001 {
+                        cv.round(r, radius, 0xffffff, (32. * hover_amount).round() as u8, false, false);
+                    }
+                    self.draw_media(&cv, r, item.control_index, media_card::Look { ink, accent, radius });
+                    continue;
                 }
                 if item.kind.is_volume() {
                     let v = self
                         .slider
                         .filter(|(i, _)| *i == item.control_index)
                         .map(|(_, v)| v)
-                        .or(if item.kind.is_input() {
-                            self.snapshot.mic_volume
-                        } else {
-                            self.snapshot.volume
-                        })
+                        .or(self.shown_value(item.kind))
                         .unwrap_or(0.)
                         .clamp(0., 100.);
                     let pill_h = if minimized {
@@ -1601,10 +2258,28 @@ impl State {
                         self.hits.push((action, track));
                     }
                     if !minimized {
+                        let shift = if item.kind == Kind::Volume
+                            && !self.editing
+                            && self.snapshot.outputs.len() > 1
+                        {
+                            let b = [r[2] - 26., r[1] - 4., r[2], r[1] + 24.];
+                            let outputs = Action::Outputs(item.control_index);
+                            Self::draw_outputs_button(
+                                &cv,
+                                b,
+                                self.hover == Some(outputs),
+                                self.pressed == Some(outputs),
+                                ink,
+                            );
+                            self.hits.push((outputs, b));
+                            28.
+                        } else {
+                            0.
+                        };
                         cv.text_alpha(
                             &item.title,
-                            [r[0] + 4., r[1] + 2., r[2] - 44., r[1] + 20.],
-                            11.,
+                            [r[0] + 4., r[1] + 2., r[2] - 44. - shift, r[1] + 20.],
+                            12.,
                             true,
                             ink,
                             0,
@@ -1612,8 +2287,8 @@ impl State {
                         );
                         cv.text_alpha(
                             &format!("{}%", v.round()),
-                            [r[2] - 44., r[1] + 2., r[2] - 4., r[1] + 20.],
-                            10.,
+                            [r[2] - 48. - shift, r[1] + 2., r[2] - 4. - shift, r[1] + 20.],
+                            12.,
                             false,
                             ink,
                             2,
@@ -1635,7 +2310,7 @@ impl State {
                         [track[0], track[1], track[0] + fill_w, track[3]],
                         pill_h / 2.,
                         accent,
-                        if item.available { 210 } else { 105 },
+                        if item.available && !self.muted_for(item.kind) { 210 } else { 105 },
                         false,
                         false,
                     );
@@ -1675,11 +2350,7 @@ impl State {
                     } else {
                         0xffffff
                     };
-                    let icon_kind = if if item.kind.is_input() {
-                        self.snapshot.mic_muted
-                    } else {
-                        self.snapshot.muted
-                    } {
+                    let icon_kind = if self.muted_for(item.kind) {
                         if item.kind.is_input() {
                             Kind::MicMute
                         } else {
@@ -1775,7 +2446,7 @@ impl State {
                         cv.text_alpha(
                             &item.title,
                             [r[0] + 2., disc[3] + 4., r[2] - 2., disc[3] + 20.],
-                            10.5,
+                            12.,
                             true,
                             ink,
                             1,
@@ -1784,7 +2455,7 @@ impl State {
                         cv.text_alpha(
                             &item.subtitle,
                             [r[0] + 2., disc[3] + 19., r[2] - 2., disc[3] + 34.],
-                            8.5,
+                            12.,
                             false,
                             ink,
                             1,
@@ -1867,11 +2538,7 @@ impl State {
                         .slider
                         .filter(|(i, _)| *i == tile.index)
                         .map(|(_, v)| v)
-                        .or(if c.kind.is_input() {
-                            self.snapshot.mic_volume
-                        } else {
-                            self.snapshot.volume
-                        })
+                        .or(self.shown_value(c.kind))
                         .unwrap_or(0.)
                         .clamp(0., 100.);
                     let pill_h = if minimized {
@@ -1889,10 +2556,28 @@ impl State {
                         self.hits.push((action, track));
                     }
                     if !minimized {
+                        let shift = if c.kind == Kind::Volume
+                            && !self.editing
+                            && self.snapshot.outputs.len() > 1
+                        {
+                            let b = [r[2] - 26., r[1] - 4., r[2], r[1] + 24.];
+                            let outputs = Action::Outputs(tile.index);
+                            Self::draw_outputs_button(
+                                &cv,
+                                b,
+                                self.hover == Some(outputs),
+                                self.pressed == Some(outputs),
+                                ink,
+                            );
+                            self.hits.push((outputs, b));
+                            28.
+                        } else {
+                            0.
+                        };
                         cv.text_alpha(
                             &c.label,
-                            [r[0] + 4., r[1] + 2., r[2] - 44., r[1] + 20.],
-                            11.,
+                            [r[0] + 4., r[1] + 2., r[2] - 44. - shift, r[1] + 20.],
+                            12.,
                             true,
                             ink,
                             0,
@@ -1900,8 +2585,8 @@ impl State {
                         );
                         cv.text_alpha(
                             &format!("{}%", v.round()),
-                            [r[2] - 44., r[1] + 2., r[2] - 4., r[1] + 20.],
-                            10.,
+                            [r[2] - 48. - shift, r[1] + 2., r[2] - 4. - shift, r[1] + 20.],
+                            12.,
                             false,
                             ink,
                             2,
@@ -1923,7 +2608,7 @@ impl State {
                         [track[0], track[1], track[0] + fill_w, track[3]],
                         pill_h / 2.,
                         accent,
-                        if available { 210 } else { 105 },
+                        if available && !self.muted_for(c.kind) { 210 } else { 105 },
                         false,
                         false,
                     );
@@ -1963,11 +2648,7 @@ impl State {
                     } else {
                         0xffffff
                     };
-                    let icon_kind = if if c.kind.is_input() {
-                        self.snapshot.mic_muted
-                    } else {
-                        self.snapshot.muted
-                    } {
+                    let icon_kind = if self.muted_for(c.kind) {
                         if c.kind.is_input() {
                             Kind::MicMute
                         } else {
@@ -2092,7 +2773,7 @@ impl State {
                         cv.text_alpha(
                             title,
                             [r[0] + 2., disc[3] + 4., r[2] - 2., disc[3] + 20.],
-                            10.5,
+                            12.,
                             true,
                             ink,
                             1,
@@ -2101,7 +2782,7 @@ impl State {
                         cv.text_alpha(
                             &status,
                             [r[0] + 2., disc[3] + 19., r[2] - 2., disc[3] + 34.],
-                            8.5,
+                            12.,
                             false,
                             ink,
                             1,
@@ -2171,7 +2852,18 @@ impl State {
                 [0.25, 0.1, 0.25, 1.],
             );
             let hover_amount = motion.sample(now);
-            if motion.moving(now) && self.hover_clock.is_none() {
+            let mut moving = motion.moving(now);
+            cv.set_text_halo(halo);
+            if !self.editing && !c.kind.is_volume() && c.kind != Kind::Media {
+                let held = available && self.pressed == Some(action);
+                let (press, pressing) = press_amount(&mut self.hover_motion, &c.id, held, now, instant);
+                moving |= pressing;
+                if press > 0.001 {
+                    let s = 1. - (1. - PRESS_SCALE) * press;
+                    cv.transform_about([(r[0] + r[2]) / 2., (r[1] + r[3]) / 2.], s, 0.);
+                }
+            }
+            if moving && self.hover_clock.is_none() {
                 self.hover_clock = Some(crate::motion::FrameClock::start());
                 SetTimer(self.hwnd, 3, crate::motion::frame_interval_ms(), None);
             }
@@ -2226,6 +2918,15 @@ impl State {
             }) {
                 cv.round(r, radius, card_accent, 230, true, false);
             }
+            if c.kind == Kind::Media {
+                let look = media_card::Look {
+                    ink,
+                    accent: card_accent,
+                    radius,
+                };
+                self.draw_media(&cv, r, tile.index, look);
+                continue;
+            }
             if c.kind.is_group() {
                 self.icons
                     .draw(self.dpi, &cv, c.kind, r[0] + 12., r[1] + 7., 18., ink, true);
@@ -2237,7 +2938,7 @@ impl State {
                         r[2] - 10.,
                         r[1] + if h <= 160. { 20. } else { 27. },
                     ],
-                    if h <= 160. { 9. } else { 11. },
+                    if h <= 160. { 12. } else { 13. },
                     true,
                     ink,
                     0,
@@ -2251,7 +2952,7 @@ impl State {
                             "No devices connected"
                         },
                         [r[0] + 12., r[1] + 28., r[2] - 12., r[3] - 4.],
-                        10.,
+                        12.,
                         false,
                         ink,
                         0,
@@ -2259,10 +2960,12 @@ impl State {
                 }
                 for (j, (device_id, name, on, enabled)) in devices.iter().enumerate() {
                     let rr = if h <= 240. {
+                        let cell = model::compact_device_width(w);
+                        let x = r[0] + 12. + j as f32 * cell;
                         [
-                            r[0] + 12. + j as f32 * 176.,
+                            x,
                             r[1] + if h <= 160. { 20. } else { 27. },
-                            r[0] + 180. + j as f32 * 176.,
+                            x + cell - 8.,
                             r[3] - 3.,
                         ]
                     } else {
@@ -2308,7 +3011,7 @@ impl State {
                             cv.text(
                                 device,
                                 [rr[0] + 8., rr[1], toggle[0] - 7., rr[1] + 18.],
-                                11.,
+                                12.,
                                 true,
                                 ink,
                                 0,
@@ -2325,7 +3028,7 @@ impl State {
                             cv.text(
                                 &format!("Main Display · {device}"),
                                 [rr[0] + 8., rr[1], toggle[0] - 7., rr[3]],
-                                10.,
+                                12.,
                                 true,
                                 ink,
                                 0,
@@ -2348,7 +3051,7 @@ impl State {
                                 },
                                 rr[3],
                             ],
-                            11.,
+                            12.,
                             *on,
                             ink,
                             0,
@@ -2414,13 +3117,7 @@ impl State {
                 self.icons.draw(
                     self.dpi,
                     &cv,
-                    if c.kind.is_volume()
-                        && if c.kind.is_input() {
-                            self.snapshot.mic_muted
-                        } else {
-                            self.snapshot.muted
-                        }
-                    {
+                    if c.kind.is_volume() && self.muted_for(c.kind) {
                         if c.kind.is_input() {
                             Kind::MicMute
                         } else {
@@ -2491,7 +3188,7 @@ impl State {
                         },
                         label_y + 22.,
                     ],
-                    if small { 10.5 } else { 12. },
+                    if small { 12. } else { 13. },
                     true,
                     ink,
                     0,
@@ -2509,15 +3206,36 @@ impl State {
                             ],
                         ));
                     }
+                    // Output switcher replaces the old "Audio output" card.
+                    let outputs_button = (c.kind == Kind::Volume
+                        && !self.editing
+                        && !tiny
+                        && !collapsed
+                        && self.snapshot.outputs.len() > 1)
+                        .then(|| {
+                            if small {
+                                [r[2] - 32., r[1] + 2., r[2] - 4., r[1] + 30.]
+                            } else {
+                                [r[2] - 42., r[1] + 8., r[2] - 10., r[1] + 40.]
+                            }
+                        });
+                    let percent_shift = if outputs_button.is_some() { 30. } else { 0. };
+                    if let Some(b) = outputs_button {
+                        let action = Action::Outputs(tile.index);
+                        Self::draw_outputs_button(
+                            &cv,
+                            b,
+                            self.hover == Some(action),
+                            self.pressed == Some(action),
+                            ink,
+                        );
+                        self.hits.push((action, b));
+                    }
                     let v = self
                         .slider
                         .filter(|(i, _)| *i == tile.index)
                         .map(|(_, v)| v)
-                        .or(if c.kind.is_input() {
-                            self.snapshot.mic_volume
-                        } else {
-                            self.snapshot.volume
-                        })
+                        .or(self.shown_value(c.kind))
                         .unwrap_or(0.);
                     let track_h = if material == lenses::CLOUD && !tiny {
                         12.
@@ -2556,7 +3274,7 @@ impl State {
                         ],
                         track_h / 2.,
                         card_accent,
-                        230,
+                        if self.muted_for(c.kind) { 90 } else { 230 },
                         false,
                         false,
                     );
@@ -2576,8 +3294,8 @@ impl State {
                     if small && !collapsed {
                         cv.text(
                             &format!("{}%", v.round()),
-                            [r[2] - 44., r[1] + 2., r[2] - 10., r[1] + 23.],
-                            9.,
+                            [r[2] - 50. - percent_shift, r[1] + 2., r[2] - 10. - percent_shift, r[1] + 23.],
+                            12.,
                             false,
                             ink,
                             2,
@@ -2586,7 +3304,7 @@ impl State {
                     if !small {
                         cv.text(
                             &format!("{}%", v.round()),
-                            [r[0] + 45., r[1] + 13., r[2] - 14., r[1] + 37.],
+                            [r[0] + 45., r[1] + 13., r[2] - 14. - percent_shift, r[1] + 37.],
                             12.,
                             false,
                             ink,
@@ -2618,11 +3336,11 @@ impl State {
                             y + if c.kind == Kind::Hdr { 24. } else { 19. },
                         ],
                         if c.kind == Kind::Hdr {
-                            11.
+                            12.
                         } else if small {
-                            8.5
+                            12.
                         } else {
-                            10.
+                            12.
                         },
                         c.kind == Kind::Hdr,
                         ink,
@@ -2729,7 +3447,7 @@ impl State {
                     cv.text("←", back, 13., true, ink, 1);
                     self.hits.push((Action::Back, back));
                     cv.text(
-                        &c.label,
+                        if c.kind == Kind::Volume { "Audio output" } else { &c.label },
                         [54., 58., w - 18., 84.],
                         12.,
                         true,
@@ -2754,7 +3472,7 @@ impl State {
                                 "No devices connected"
                             },
                             [18., 92., w - 18., h - 18.],
-                            11.,
+                            12.,
                             false,
                             ink,
                             0,
@@ -2812,7 +3530,7 @@ impl State {
                             cv.text_alpha(
                                 name,
                                 [rr[0] + 14., rr[1], rr[2] - 44., rr[3]],
-                                11.,
+                                12.,
                                 *on,
                                 row_ink,
                                 0,
@@ -2883,7 +3601,7 @@ impl State {
             let (tiles, headers, _) = model::manager_layout(&items, w, h, self.scroll);
             let cv = Canvas::new(frame.dc, self.dpi);
             for (title, rect) in headers {
-                cv.text(title, rect, 11., true, ink, 0);
+                cv.text(title, rect, 12., true, ink, 0);
             }
             for tile in tiles {
                 let original = filtered[tile.index].0;
@@ -3003,7 +3721,7 @@ impl State {
                 cv.text(
                     detail,
                     [r[0] + 10., r[1] + 119., r[2] - 10., r[3] - 4.],
-                    9.,
+                    12.,
                     false,
                     ink,
                     0,
@@ -3023,11 +3741,12 @@ impl State {
         }
         RestoreDC(frame.dc, saved);
         let c = Canvas::new(frame.dc, self.dpi);
+        c.set_text_halo(halo);
         if self.manager {
             c.text(
                 "CONTROL LIBRARY",
                 [24., 14., w - 70., 32.],
-                9.,
+                12.,
                 false,
                 ink,
                 0,
@@ -3058,15 +3777,15 @@ impl State {
             c.text(
                 &format!("{} / 40 controls", self.config.controls.len()),
                 [24., h - 46., w - 110., h - 18.],
-                10.,
+                12.,
                 false,
                 ink,
                 0,
             );
-            let done = [w - 94., h - 48., w - 24., h - 18.];
+            let done = [w - 94., h - 50., w - 24., h - 18.];
             c.soft_shadow(done, 15., 12., 3., 2.);
             c.round(done, 15., 0xffffff, 130, false, false);
-            c.text("Done", done, 11., false, ink, 1);
+            c.text("Done", done, 12., false, ink, 1);
             self.hits.push((Action::Back, done));
         }
         for (label, r) in [
@@ -3078,7 +3797,7 @@ impl State {
                 } else {
                     "Edit"
                 },
-                [18., 12., 68., 42.],
+                [18., 11., 68., 43.],
             ),
             (
                 if self.editing && !self.manager && w >= 220. {
@@ -3086,7 +3805,7 @@ impl State {
                 } else {
                     ""
                 },
-                [76., 12., 130., 42.],
+                [76., 11., 130., 43.],
             ),
         ] {
             if !label.is_empty() {
@@ -3110,13 +3829,13 @@ impl State {
                     c.text(
                         label,
                         [r[0] + 22., r[1], r[2] - 3., r[3]],
-                        10.,
+                        12.,
                         true,
                         ink,
                         1,
                     );
                 } else {
-                    c.text(label, r, 10., true, ink, 1);
+                    c.text(label, r, 12., true, ink, 1);
                 }
             }
         }
@@ -3184,7 +3903,7 @@ impl State {
             c.text(
                 &self.error,
                 [26., h - 40., w - 26., h - 14.],
-                9.,
+                12.,
                 false,
                 ink,
                 0,
@@ -3226,9 +3945,9 @@ impl State {
                 frame.retain_control_backing(bg, *r, radius, 1.);
             }
             RestoreDC(frame.dc, clip);
-            frame.retain_control_backing(bg, [18., 12., 68., 42.], 15., 1.);
+            frame.retain_control_backing(bg, [18., 11., 68., 43.], 15., 1.);
             if self.editing && !self.manager && w >= 220. {
-                frame.retain_control_backing(bg, [76., 12., 130., 42.], 15., 1.);
+                frame.retain_control_backing(bg, [76., 11., 130., 43.], 15., 1.);
             }
             settings_ui::retain_header_backing(&mut frame, bg, self.hwnd, w);
         }
@@ -3253,6 +3972,29 @@ impl State {
             if !self.editing && !self.manager {
                 let reveal = crate::widget_header::visual(self.hwnd).alpha;
                 frame.fade_control_region(bg, [10., 5., 75., 51.], reveal);
+            }
+        }
+        // The equaliser goes on last so ticks can redraw just its spot.
+        match self.eq_spot.filter(|&(x, base, _)| {
+            let r = media_card::bars_rect(x, base);
+            r[0] >= 14. && r[1] >= 54. && r[2] <= w - 14. && r[3] <= h - 12.
+        }) {
+            Some((x, base, color)) => {
+                let [x0, y0, x1, y1] = self.eq_pixels(x, base);
+                if let Some(mut saved) = self
+                    .eq_base
+                    .take()
+                    .filter(|b| b.width == frame.width && b.height == frame.height)
+                    .or_else(|| Buffer::plain(frame.width, frame.height, self.dpi))
+                {
+                    saved.copy_region_from(&frame, x0, y0, x1, y1);
+                    self.eq_base = Some(saved);
+                }
+                self.draw_eq(&frame, x, base, color);
+            }
+            None => {
+                self.eq_spot = None;
+                self.eq_base = None;
             }
         }
         frame.present_with_alpha(self.hwnd, true);
@@ -3534,6 +4276,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_LBUTTONDOWN => {
             let p = point(lp);
             s.pressed = s.hit(p);
+            // Arrow keys follow the last volume slider clicked, until clicking elsewhere.
+            if !matches!(s.pressed, Some(Action::Slider(_))) {
+                s.volume_focus = None;
+            }
             if let Some(Action::Scroll(horizontal)) = s.pressed {
                 if let Some((track, thumb, max, _)) = s.scrollbar() {
                     let pos = if horizontal {
@@ -3571,13 +4317,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         .config
                         .controls
                         .get(i)
-                        .map_or(0., |c| {
-                            if c.kind.is_input() {
-                                s.snapshot.mic_volume.unwrap_or(0.)
-                            } else {
-                                s.snapshot.volume.unwrap_or(0.)
-                            }
-                        })
+                        .map_or(0., |c| s.slider_value(c.kind).unwrap_or(0.))
                         .clamp(0., 100.);
                     let span = (rect[2] - rect[0] - 28.).max(1.);
                     let direct_v = ((p.x as f32 / s.dpi - rect[0] - 14.) / span * 100.).clamp(0., 100.);
@@ -3586,12 +4326,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     let target_v = if is_near_thumb { cur_v } else { direct_v };
                     s.slider = Some((i, target_v));
                     s.slider_anchor = Some((p.x as f32 / s.dpi, target_v));
+                    s.volume_focus = Some(i);
                     if let Some(c) = s.config.controls.get(i).cloned() {
-                        if c.kind.is_input() {
-                            s.snapshot.mic_volume = Some(target_v);
-                        } else {
-                            s.snapshot.volume = Some(target_v);
+                        // The hand takes over from any running animation.
+                        if let Some(key) = State::motion_key(c.kind) {
+                            s.hover_motion.remove(key);
                         }
+                        s.set_slider_value(c.kind, target_v);
                         if !is_near_thumb {
                             s.last_volume_dispatch = Instant::now();
                             s.command(c, target_v);
@@ -3724,12 +4465,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         ((p.x as f32 / s.dpi - rect[0] - 14.) / span * 100.).clamp(0., 100.)
                     };
                     s.slider = Some((i, v));
-                    if let Some(c) = s.config.controls.get(i) {
-                        if c.kind.is_input() {
-                            s.snapshot.mic_volume = Some(v);
-                        } else {
-                            s.snapshot.volume = Some(v);
-                        }
+                    if let Some(kind) = s.config.controls.get(i).map(|c| c.kind) {
+                        s.set_slider_value(kind, v);
                     }
                     if (v - prev_v).abs() >= 0.5 {
                         if let Some(c) = s.config.controls.get(i).cloned() {
@@ -3817,6 +4554,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_MOUSEWHEEL => {
+            // Over a volume card the wheel changes volume (2% per notch) instead of scrolling.
+            let mut pointer = POINT {
+                x: (lp & 0xffff) as i16 as i32,
+                y: ((lp >> 16) & 0xffff) as i16 as i32,
+            };
+            ScreenToClient(hwnd, &mut pointer);
+            if !s.editing && !s.manager && s.slider.is_none() {
+                if let Some(i) = s.volume_at(pointer) {
+                    let notches = (wp >> 16) as i16 as f32 / 120.;
+                    s.nudge_volume(i, notches * 2.);
+                    return 0;
+                }
+            }
             let max = s.scrollbar().map_or(0., |(_, _, max, _)| max).max(0.);
             s.scroll_target = (s.scroll_target - ((wp >> 16) as i16 as f32 / 120.) * 60.).clamp(0., max);
             if (s.scroll_target - s.scroll).abs() >= 0.2 {
@@ -3849,7 +4599,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             InvalidateRect(hwnd, null(), 0);
             0
         }
+        WM_KEYDOWN
+            if s.volume_focus.is_some()
+                && matches!(wp as u16, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN) =>
+        {
+            let step = if GetKeyState(VK_SHIFT as i32) < 0 { 5. } else { 1. };
+            let sign = if matches!(wp as u16, VK_LEFT | VK_DOWN) { -1. } else { 1. };
+            if let Some(i) = s.volume_focus {
+                s.nudge_volume(i, sign * step);
+            }
+            0
+        }
         WM_KEYDOWN if wp == VK_ESCAPE as usize => {
+            s.volume_focus = None;
             s.moving = None;
             s.slider = None;
             s.slider_anchor = None;
@@ -3881,11 +4643,23 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             s.save();
             0
         }
+        WM_TIMER if wp == MEDIA_TICK => {
+            // media_animating is set by the last paint while something plays.
+            if s.media_animating && IsWindowVisible(hwnd) != 0 {
+                if !s.frame_queued && s.hover_clock.is_none() && !s.present_eq() {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            } else {
+                KillTimer(hwnd, MEDIA_TICK);
+                s.media_ticking = false;
+            }
+            0
+        }
         WM_TIMER if wp == 3 => {
             let now = s.hover_epoch.elapsed().as_secs_f64() * 1000.;
             if !s.hover_motion.values().any(|v| v.moving(now)) {
                 KillTimer(hwnd, 3);
-                s.hover_clock = None;
+                s.clock_stopped();
             }
             if !s.frame_queued {
                 InvalidateRect(hwnd, null(), 0);
@@ -3916,7 +4690,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let now = s.hover_epoch.elapsed().as_secs_f64() * 1000.;
                 if !s.hover_motion.values().any(|v| v.moving(now)) {
                     KillTimer(hwnd, 3);
-                    s.hover_clock = None;
+                    s.clock_stopped();
                 }
                 dirty = true;
             }
@@ -3956,18 +4730,37 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             s.drain_worker(hwnd);
             0
         }
+        m if m == live_audio::VOLUME_CHANGED => {
+            s.on_live_volume();
+            0
+        }
+        m if m == media::MEDIA_CHANGED => {
+            s.on_media();
+            0
+        }
+        WM_POWERBROADCAST if wp as u32 == PBT_POWERSETTINGCHANGE && lp != 0 => {
+            let setting = &*(lp as *const windows_sys::Win32::System::Power::POWERBROADCAST_SETTING);
+            let guid = windows_sys::core::GUID::from_u128(brightness::BRIGHTNESS_SETTING);
+            let ours = setting.PowerSetting.data1 == guid.data1
+                && setting.PowerSetting.data2 == guid.data2
+                && setting.PowerSetting.data3 == guid.data3
+                && setting.PowerSetting.data4 == guid.data4;
+            if ours && setting.DataLength >= 4 {
+                let level = std::ptr::read_unaligned(setting.Data.as_ptr() as *const u32);
+                s.apply_live_brightness(level as f32);
+            }
+            1
+        }
         WM_TIMER if wp == 1 => {
             s.drain_worker(hwnd);
             let visible = IsWindowVisible(hwnd) != 0;
             let poll_due = s.last_poll.elapsed() > Duration::from_secs(5);
-            if visible && poll_due {
-                if s.slider.is_none() && s.glass.borrow_mut().refresh() {
-                    s.key.clear();
-                    InvalidateRect(hwnd, null(), 0);
-                }
-                if s.slider.is_none() {
-                    s.read();
-                }
+            // Audio arrives through Core Audio callbacks and displays through
+            // WM_DISPLAYCHANGE, so this slow tick no longer re-reads devices; it
+            // only keeps the wallpaper sample and desktop pinning current.
+            if visible && poll_due && s.slider.is_none() && s.glass.borrow_mut().refresh() {
+                s.key.clear();
+                InvalidateRect(hwnd, null(), 0);
             }
             if !s.pending {
                 SetTimer(hwnd, 1, 5000, None);
@@ -3980,6 +4773,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_SIZE => {
             InvalidateRect(hwnd, null(), 0);
+            0
+        }
+        crate::layouts::SAVE_POSITION => {
+            s.bounds();
             0
         }
         windows_sys::Win32::UI::WindowsAndMessaging::WM_MOVE => {
@@ -4036,6 +4833,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_NCDESTROY => {
+            if s.brightness_note != 0 {
+                windows_sys::Win32::System::Power::UnregisterPowerSettingNotification(s.brightness_note);
+                s.brightness_note = 0;
+            }
             KillTimer(hwnd, 3);
             KillTimer(hwnd, 1);
             KillTimer(hwnd, 2);
@@ -4266,10 +5067,13 @@ mod tests {
                     name: "Speakers".into(),
                     selected: true,
                 }];
+                // Same three equal cards as before Now Playing existed; leave
+                // "Displays" out so the manager still has a card to add below.
+                s.config.controls.retain(|c| c.kind != Kind::Media && c.kind != Kind::Brightness);
                 s.config
-                    .add(Kind::MicVolume, String::new(), "Microphone volume".into());
+                    .add(Kind::Hdr, "screen-1".into(), "Screen 1 · HDR".into());
                 s.config
-                    .add(Kind::MicMute, String::new(), "Microphone mute".into());
+                    .add(Kind::Hdr, "screen-2".into(), "Screen 2 · HDR".into());
                 original = s.config.controls.clone();
                 s.paint();
                 capture(&s, "compact");
@@ -4657,6 +5461,430 @@ mod tests {
             }
             drop(host);
             crate::fusion::shutdown();
+        }
+    }
+    fn export_png(s: &State, name: &str) {
+        let Some(dir) = std::env::var_os("LUMEN_CONTROLS_PNG") else {
+            return;
+        };
+        let f = s.frame.as_ref().unwrap();
+        let mut px = unsafe { f.snapshot() };
+        for p in px.chunks_exact_mut(4) {
+            p.swap(0, 2);
+            if p[3] > 0 {
+                for k in 0..3 {
+                    p[k] = (p[k] as u32 * 255 / p[3] as u32).min(255) as u8;
+                }
+            }
+        }
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        image::save_buffer(dir.join(format!("{name}.png")), &px, f.width as u32, f.height as u32, image::ColorType::Rgba8)
+            .unwrap();
+    }
+    #[test]
+    #[ignore = "timing diagnostic; run with --release"]
+    fn playing_frame_cost() {
+        let _lock = crate::native_ui_test_lock();
+        let _runtime = render::Runtime::start().unwrap();
+        let root = std::env::temp_dir().join(format!("lumen-controls-cost-{}", std::process::id()));
+        unsafe {
+            let shared = Rc::new(RefCell::new(Glass::new(13., 1.)));
+            crate::fusion::init(shared.clone());
+            let host = Host::create(&root, shared.clone(), true, true).unwrap();
+            let mut s = host.state.borrow_mut();
+            SetWindowPos(s.hwnd, null_mut(), 0, 0, 370, 374, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            s.config.controls = Config::default().controls;
+            s.snapshot.volume = Some(44.);
+            s.snapshot.brightness = Some(60.);
+            s.apply_media(media::Snapshot { sessions: vec![media::MediaSession::sample("Chrome", "Song", true)], active: 0 });
+            s.media_previous = None;
+            s.hover_motion.clear();
+            s.paint();
+            let started = Instant::now();
+            for _ in 0..60 {
+                s.paint();
+            }
+            eprintln!("playing frame: {:.2} ms", started.elapsed().as_secs_f64() * 1000. / 60.);
+        }
+    }
+    #[test]
+    fn now_playing_card_renders_controls_switches_sessions_and_cross_fades() {
+        let _lock = crate::native_ui_test_lock();
+        let _runtime = render::Runtime::start().unwrap();
+        let root = std::env::temp_dir().join(format!("lumen-controls-media-{}", std::process::id()));
+        unsafe {
+            let shared = Rc::new(RefCell::new(Glass::new(13., 1.)));
+            crate::fusion::init(shared.clone());
+            let host = Host::create(&root, shared.clone(), true, true).unwrap();
+            let mut s = host.state.borrow_mut();
+            s.dpi = 1.;
+            SetWindowPos(s.hwnd, null_mut(), 0, 0, 370, 340, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            s.config.controls = Config::default().controls;
+            assert_eq!(
+                s.config.controls.iter().map(|c| c.kind).collect::<Vec<_>>(),
+                [Kind::Volume, Kind::Brightness, Kind::Media]
+            );
+            // No WMI brightness in this test: the Brightness card is hidden entirely.
+            assert!(s.snapshot.brightness.is_none());
+            assert!(!s.tiles(370., 340., 0.).0.iter().any(|t| t.index == 1));
+            assert!(!s.catalog().iter().any(|c| c.kind == Kind::Brightness));
+            s.snapshot.volume = Some(44.);
+            // Cover art: an orange/teal split, so the tint is visible.
+            let mut img = image::RgbaImage::new(120, 120);
+            for (x, _, p) in img.enumerate_pixels_mut() {
+                *p = if x < 60 { image::Rgba([240, 140, 60, 255]) } else { image::Rgba([40, 170, 180, 255]) };
+            }
+            let mut png = vec![];
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            let (rgba, average) = media::prepare_thumb(&png).unwrap();
+            let mut song = media::MediaSession::sample("Spotify", "Lạc Trôi", true);
+            song.artist = "Sơn Tùng M-TP".into();
+            song.thumb = Some(media::Thumb {
+                key: "cover".into(),
+                rgba: std::sync::Arc::new(rgba),
+                average,
+            });
+            let video = media::MediaSession::sample("Chrome", "Lo-fi beats to relax", false);
+            for design in ["cloud", "lumen", "soft-violet", "liquid-pastel", "compact"] {
+                s.config.design = design.into();
+                s.key.clear();
+                // Through apply_media, as the worker would: an expanding card refits the window.
+                s.apply_media(media::Snapshot { sessions: vec![song.clone(), video.clone()], active: 0 });
+                s.media_previous = None;
+                s.hover_motion.remove(MEDIA_FADE);
+                s.paint();
+                let end = s.tiles(s.size()[0], s.size()[1], 0.).0.iter().map(|t| t.rect[3]).fold(0f32, f32::max);
+                if design != "compact" {
+                    assert!((s.size()[1] - (end + 18.)).abs() < 2., "{design}: window fits its cards");
+                }
+                export_png(&s, &format!("media-{design}"));
+                for hit in [media_card::MediaHit::Previous, media_card::MediaHit::Toggle, media_card::MediaHit::Next] {
+                    let r = s
+                        .hits
+                        .iter()
+                        .find(|(a, _)| matches!(a, Action::Media(_, h) if *h == hit))
+                        .map(|(_, r)| *r)
+                        .unwrap_or_else(|| panic!("{design}: {hit:?} button"));
+                    assert!(r[3] - r[1] >= 32. * 0.96 - 0.01, "{design}: {hit:?} at least 32 px tall: {r:?}");
+                    let center = POINT { x: ((r[0] + r[2]) / 2.) as i32, y: ((r[1] + r[3]) / 2.) as i32 };
+                    assert!(matches!(s.hit(center), Some(Action::Media(_, h)) if h == hit), "{design}: {hit:?} reachable");
+                }
+                assert!(
+                    s.hits.iter().any(|(a, _)| matches!(a, Action::Media(_, media_card::MediaHit::Switch))),
+                    "{design}: two sessions offer a switch"
+                );
+                assert!(s.media_animating, "{design}: the equaliser keeps frames coming while playing");
+
+                // Track change: the old title fades out instead of jumping.
+                let mut next = song.clone();
+                next.title = "Chúng Ta Của Hiện Tại".into();
+                s.apply_media(media::Snapshot { sessions: vec![next], active: 0 });
+                if !State::reduced_motion() {
+                    let (old, alpha) = s.media_fade().expect("cross-fade running");
+                    assert_eq!(old.title, "Lạc Trôi");
+                    assert!(alpha > 0.5);
+                }
+
+                // Nothing playing: collapsed card, no buttons.
+                s.apply_media(media::Snapshot::default());
+                s.paint();
+                export_png(&s, &format!("media-{design}-idle"));
+                assert!(!s.hits.iter().any(|(a, _)| matches!(a, Action::Media(..))), "{design}: idle has no buttons");
+                assert!(!s.media_animating);
+            }
+        }
+    }
+    #[test]
+    fn cards_glide_to_a_new_layout_but_snap_on_resize() {
+        let _lock = crate::native_ui_test_lock();
+        let _runtime = render::Runtime::start().unwrap();
+        let root = std::env::temp_dir().join(format!("lumen-controls-glide-{}", std::process::id()));
+        unsafe {
+            let shared = Rc::new(RefCell::new(Glass::new(13., 1.)));
+            crate::fusion::init(shared.clone());
+            let host = Host::create(&root, shared.clone(), true, true).unwrap();
+            let mut s = host.state.borrow_mut();
+            let keys = vec!["a".to_string()];
+            let first = [[20., 60., 200., 140.]];
+            let mut r = first;
+            s.glide_layout(&keys, &first, &mut r, 370.);
+            assert_eq!(r, first, "first layout appears in place");
+            // A card above was removed: the card glides up instead of jumping.
+            let moved = [[20., 10., 200., 90.]];
+            let mut r = [[20., 0., 200., 80.]]; // same layout scrolled by 10
+            s.glide_layout(&keys, &moved, &mut r, 370.);
+            if !State::reduced_motion() {
+                assert!((r[0][1] - 50.).abs() < 1., "starts from the old place, keeps the scroll offset: {}", r[0][1]);
+                assert!(s.layout_gliding());
+                // Shrinking the window waits for the glide.
+                s.refit = false;
+                s.hover_epoch -= Duration::from_millis(LAYOUT_GLIDE_MS as u64 + 20);
+                let mut r = moved;
+                s.glide_layout(&keys, &moved, &mut r, 370.);
+                assert_eq!(r, moved, "lands on the new layout");
+                assert!(!s.layout_gliding());
+            }
+            // Width changes (resizing) move cards at once.
+            let wide = [[20., 10., 300., 90.]];
+            let mut r = wide;
+            s.glide_layout(&keys, &wide, &mut r, 470.);
+            assert_eq!(r, wide);
+            assert!(!s.layout_gliding());
+        }
+    }
+    #[test]
+    fn button_press_scales_down_and_back() {
+        let mut motion = std::collections::HashMap::new();
+        let (a, moving) = press_amount(&mut motion, "x", true, 0., false);
+        assert_eq!(a, 0.);
+        assert!(moving);
+        assert_eq!(press_amount(&mut motion, "x", true, 200., false).0, 1.);
+        let (a, _) = press_amount(&mut motion, "x", false, 200., false);
+        assert_eq!(a, 1., "release eases back from fully pressed");
+        assert_eq!(press_amount(&mut motion, "x", false, 400., false).0, 0.);
+        // Reduced motion: instant.
+        assert_eq!(press_amount(&mut motion, "y", true, 0., true), (1., false));
+        assert!(PRESS_SCALE > 0.9 && PRESS_SCALE < 1.);
+    }
+    #[test]
+    fn brightness_card_shows_when_supported_and_behaves_like_its_own_slider() {
+        let _lock = crate::native_ui_test_lock();
+        let _runtime = render::Runtime::start().unwrap();
+        let root = std::env::temp_dir().join(format!("lumen-controls-bright-{}", std::process::id()));
+        unsafe {
+            let shared = Rc::new(RefCell::new(Glass::new(13., 1.)));
+            crate::fusion::init(shared.clone());
+            let host = Host::create(&root, shared.clone(), true, true).unwrap();
+            let mut s = host.state.borrow_mut();
+            s.dpi = 1.;
+            SetWindowPos(s.hwnd, null_mut(), 0, 0, 370, 340, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            s.config.controls = Config::default().controls;
+            s.snapshot.volume = Some(44.);
+            s.snapshot.brightness = Some(60.);
+            s.snapshot.outputs = vec![
+                backend::Device { id: "a".into(), name: "Speakers".into(), selected: true },
+                backend::Device { id: "b".into(), name: "Headphones".into(), selected: false },
+            ];
+            let bright = s.config.controls.iter().position(|c| c.kind == Kind::Brightness).unwrap();
+            for design in ["cloud", "lumen", "soft-violet", "liquid-pastel", "compact"] {
+                s.config.design = design.into();
+                s.key.clear();
+                s.paint();
+                export_png(&s, &format!("brightness-{design}"));
+                assert!(
+                    s.hits.iter().any(|(a, _)| *a == Action::Slider(bright)),
+                    "{design}: brightness slider shown"
+                );
+                assert!(
+                    !s.hits.iter().any(|(a, _)| *a == Action::Outputs(bright)),
+                    "{design}: no output switcher on brightness"
+                );
+            }
+            assert!(s.catalog().iter().any(|c| c.kind == Kind::Brightness));
+
+            // Wheel step goes to brightness, not volume, and is queued as a Brightness command.
+            s.pending = true;
+            s.nudge_volume(bright, 2.);
+            assert_eq!(s.snapshot.brightness, Some(62.));
+            assert_eq!(s.snapshot.volume, Some(44.));
+            assert!(s.queued.as_ref().is_some_and(|q| q.control.kind == Kind::Brightness));
+
+            // Fn keys: glide to the new level; ignored while dragging.
+            s.apply_live_brightness(30.);
+            assert_eq!(s.snapshot.brightness, Some(30.));
+            if !State::reduced_motion() {
+                let shown = s.shown_value(Kind::Brightness).unwrap();
+                assert!(shown > 30., "glides from the previous level, got {shown}");
+            }
+            s.slider = Some((bright, 80.));
+            s.snapshot.brightness = Some(80.);
+            s.apply_live_brightness(10.);
+            assert_eq!(s.snapshot.brightness, Some(80.));
+            s.slider = None;
+
+            // The sun icon is not a mute button; muting audio leaves its icon alone.
+            let muted = s.snapshot.muted;
+            s.activate(Action::Mute(bright));
+            assert_eq!(s.snapshot.muted, muted);
+            assert!(!s.muted_for(Kind::Brightness));
+        }
+    }
+    #[test]
+    fn displays_card_becomes_now_playing_once() {
+        let root = std::env::temp_dir().join(format!("lumen-controls-migrate-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(
+            root.join("config/native-controls.json"),
+            r#"{"version":1,"controls":[{"id":"control-0","kind":"volume","target":"","label":"Volume"},{"id":"d","kind":"display","target":"","label":"Displays"}]}"#,
+        )
+        .unwrap();
+        let mut c = Config::load(&root).unwrap();
+        assert_eq!(
+            c.controls.iter().map(|c| c.kind).collect::<Vec<_>>(),
+            [Kind::Volume, Kind::Brightness, Kind::Media]
+        );
+        assert!(c.now_playing && c.brightness_card);
+        // Adding Displays back afterwards sticks.
+        c.add(Kind::Display, String::new(), "Displays".into());
+        c.save(&root).unwrap();
+        let c = Config::load(&root).unwrap();
+        assert_eq!(
+            c.controls.iter().map(|c| c.kind).collect::<Vec<_>>(),
+            [Kind::Volume, Kind::Brightness, Kind::Media, Kind::Display]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn volume_card_switches_outputs_and_dims_when_muted() {
+        let _lock = crate::native_ui_test_lock();
+        let _runtime = render::Runtime::start().unwrap();
+        let root = std::env::temp_dir().join(format!("lumen-controls-outputs-{}", std::process::id()));
+        unsafe {
+            let shared = Rc::new(RefCell::new(Glass::new(13., 1.)));
+            crate::fusion::init(shared.clone());
+            let host = Host::create(&root, shared.clone(), true, true).unwrap();
+            let mut s = host.state.borrow_mut();
+            s.dpi = 1.;
+            s.config.controls = vec![Control {
+                id: "volume".into(),
+                kind: Kind::Volume,
+                target: String::new(),
+                label: "Volume".into(),
+            }];
+            s.snapshot.volume = Some(44.);
+            let device = |id: &str, selected| backend::Device {
+                id: id.into(),
+                name: format!("{id} (Realtek)"),
+                selected,
+            };
+            for design in ["cloud", "lumen", "soft-violet", "liquid-pastel", "compact"] {
+                s.config.design = design.into();
+                s.picker = None;
+                // One output: nothing to switch, no button.
+                s.snapshot.outputs = vec![device("speakers", true)];
+                s.paint();
+                assert!(
+                    !s.hits.iter().any(|(a, _)| matches!(a, Action::Outputs(_))),
+                    "{design}: hidden with a single output"
+                );
+                s.snapshot.outputs = vec![device("speakers", true), device("headphones", false)];
+                s.paint();
+                let button = s
+                    .hits
+                    .iter()
+                    .find(|(a, _)| *a == Action::Outputs(0))
+                    .map(|(_, r)| *r)
+                    .unwrap_or_else(|| panic!("{design}: output button drawn"));
+                assert!(button[2] - button[0] >= 24. && button[3] - button[1] >= 24., "{design}: {button:?}");
+                let center = POINT {
+                    x: ((button[0] + button[2]) / 2.) as i32,
+                    y: ((button[1] + button[3]) / 2.) as i32,
+                };
+                assert_eq!(s.hit(center), Some(Action::Outputs(0)), "{design}: nothing covers it");
+                s.activate(Action::Outputs(0));
+                assert_eq!(s.picker, Some(0), "{design}: opens the output list");
+                assert_eq!(s.control_devices(&s.config.controls[0].clone()).len(), 2);
+                s.paint();
+                assert!(s.hits.iter().any(|(a, _)| *a == Action::Device(0, 1)), "{design}: rows clickable");
+                if let Some(dir) = std::env::var_os("LUMEN_CONTROLS_PNG") {
+                    let f = s.frame.as_ref().unwrap();
+                    let mut px = f.snapshot();
+                    for p in px.chunks_exact_mut(4) {
+                        p.swap(0, 2);
+                        if p[3] > 0 {
+                            for k in 0..3 {
+                                p[k] = (p[k] as u32 * 255 / p[3] as u32).min(255) as u8;
+                            }
+                        }
+                    }
+                    let dir = std::path::PathBuf::from(dir);
+                    std::fs::create_dir_all(&dir).unwrap();
+                    image::save_buffer(
+                        dir.join(format!("picker-{design}.png")),
+                        &px,
+                        f.width as u32,
+                        f.height as u32,
+                        image::ColorType::Rgba8,
+                    )
+                    .unwrap();
+                }
+                s.activate(Action::Device(0, 1));
+                assert_eq!(s.picker, None, "{design}: picking an output closes the list");
+                assert_eq!(s.snapshot.volume, Some(44.), "{design}: switching never sets volume");
+            }
+            // Muted output dims the filled part of the slider.
+            s.config.design = "cloud".into();
+            s.snapshot.muted = false;
+            s.key.clear();
+            s.paint();
+            let loud = s.frame.as_ref().unwrap().snapshot();
+            s.snapshot.muted = true;
+            s.key.clear();
+            s.paint();
+            assert_ne!(s.frame.as_ref().unwrap().snapshot(), loud);
+        }
+    }
+    #[test]
+    fn external_volume_glides_ignores_echo_while_dragging_and_wheel_steps() {
+        let _lock = crate::native_ui_test_lock();
+        let _runtime = render::Runtime::start().unwrap();
+        let root = std::env::temp_dir().join(format!("lumen-controls-live-{}", std::process::id()));
+        unsafe {
+            let shared = Rc::new(RefCell::new(Glass::new(13., 1.)));
+            crate::fusion::init(shared.clone());
+            let host = Host::create(&root, shared.clone(), true, true).unwrap();
+            let mut s = host.state.borrow_mut();
+            s.config.controls = vec![Control {
+                id: "volume".into(),
+                kind: Kind::Volume,
+                target: String::new(),
+                label: "Volume".into(),
+            }];
+            s.snapshot.volume = Some(20.);
+            s.paint();
+
+            // A keyboard volume key: the slider glides instead of jumping.
+            s.apply_live_volume(60., false);
+            assert_eq!(s.snapshot.volume, Some(60.), "target updates at once");
+            let first = s.shown_volume(false).unwrap();
+            assert!(first < 60., "drawn value starts from the old position, got {first}");
+            assert!(s.hover_clock.is_some(), "animation runs on the shared frame clock");
+            let mut samples = vec![first];
+            for _ in 0..12 {
+                std::thread::sleep(Duration::from_millis(12));
+                samples.push(s.shown_volume(false).unwrap());
+            }
+            assert!(samples.windows(2).all(|w| w[1] >= w[0]), "monotonic glide: {samples:?}");
+            assert!(samples.iter().any(|v| *v > 21. && *v < 59.), "passes through in-between values");
+            std::thread::sleep(Duration::from_millis(60));
+            assert_eq!(s.shown_volume(false), Some(60.), "settles within ~120 ms");
+
+            // Mute from Windows (e.g. the mute key).
+            s.apply_live_volume(60., true);
+            assert!(s.snapshot.muted);
+            s.apply_live_volume(60., false);
+
+            // While dragging, values from Windows never pull the thumb back.
+            s.slider = Some((0, 85.));
+            s.snapshot.volume = Some(85.);
+            s.apply_live_volume(40., false);
+            assert_eq!(s.snapshot.volume, Some(85.));
+            s.slider = None;
+
+            // Wheel / arrow steps clamp to 0–100 and animate.
+            s.snapshot.volume = Some(99.);
+            s.pending = true; // keep the hardware command queued, not executed
+            s.nudge_volume(0, 2.);
+            assert_eq!(s.snapshot.volume, Some(100.));
+            s.nudge_volume(0, 2.);
+            assert_eq!(s.snapshot.volume, Some(100.), "no step past 100");
+            s.snapshot.volume = Some(1.);
+            s.nudge_volume(0, -5.);
+            assert_eq!(s.snapshot.volume, Some(0.));
+            assert!(s.queued.is_some(), "steps reach the worker as one coalesced command");
         }
     }
     #[test]

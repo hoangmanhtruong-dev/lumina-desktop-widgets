@@ -323,7 +323,7 @@ impl State {
         }
 
         let max_right = w - 74.;
-        if left_cursor + 48. <= max_right {
+        if !crate::license::is_msix_package() && left_cursor + 48. <= max_right {
             let label = if smtc_mode {
                 if !self.playback.source.is_empty() {
                     format!("♫ {}", self.playback.source)

@@ -12,7 +12,12 @@ fn rgb(r: u32, g: u32, b: u32) -> u32 {
 pub fn color(theme: &str) -> u32 {
     match theme {
         "sunset" => rgb(164, 90, 78),
-        "paper" => rgb(243, 242, 237),
+        "paper" | "flip-light" | "dot-matrix" => rgb(243, 242, 237),
+        "lcd" => rgb(187, 205, 194),
+        "analog" => rgb(29, 32, 38),
+        "studio-analog" => rgb(38, 26, 17),
+        "neon-flip" => rgb(37, 18, 59),
+        "minimal-digital" => rgb(19, 39, 25),
         "neon" => rgb(16, 19, 16),
         "modular" => rgb(8, 9, 9),
         "ocean" => rgb(29, 42, 53),
@@ -357,6 +362,17 @@ pub(super) fn draw_content(
     muted: u32,
     emblem: bool,
 ) {
+    if crate::widget_templates::is_clock_face(&cfg.theme) {
+        crate::widget_templates::clock_face(
+            canvas,
+            [8., if h >= 150. { 40. } else { 8. }, w - 8., h - 8.],
+            &cfg.theme,
+            if cfg.hour12 { (t.wHour + 11) % 12 + 1 } else { t.wHour },
+            t.wMinute,
+            cfg.show_seconds.then_some(t.wSecond),
+        );
+        return;
+    }
     let mode = layout::mode(w, h);
     let (x, y, s) = if mode == layout::Mode::Classic {
         layout::frame(w, h)

@@ -118,3 +118,15 @@ it does not assert that every listed package is part of the running app.
 | [lucide-music](https://github.com/lucide-icons/lucide) | vendored | ISC; Feather-derived icons MIT | [LICENSE-lucide.txt](assets/lucide-music-vendored/LICENSE-lucide.txt) |
 | [lucide-controls](https://github.com/lucide-icons/lucide) | vendored | ISC; Feather-derived icons MIT | [LICENSE](assets/lucide-controls-vendored/LICENSE) |
 | [lucide-toolbar](https://github.com/lucide-icons/lucide) | vendored | ISC; Feather-derived icons MIT | [LICENSE-lucide.txt](assets/lucide-toolbar-vendored/LICENSE-lucide.txt) |
+| syn | 2.0.119 | MIT OR Apache-2.0 | [LICENSE-APACHE](rust/syn-2.0.119/LICENSE-APACHE), [LICENSE-MIT](rust/syn-2.0.119/LICENSE-MIT) |
+| windows | 0.62.2 | MIT OR Apache-2.0 | [license-apache-2.0](rust/windows-0.62.2/license-apache-2.0), [license-mit](rust/windows-0.62.2/license-mit) |
+| windows-collections | 0.3.2 | MIT OR Apache-2.0 | [license-apache-2.0](rust/windows-collections-0.3.2/license-apache-2.0), [license-mit](rust/windows-collections-0.3.2/license-mit) |
+| windows-core | 0.62.2 | MIT OR Apache-2.0 | [license-apache-2.0](rust/windows-core-0.62.2/license-apache-2.0), [license-mit](rust/windows-core-0.62.2/license-mit) |
+| windows-future | 0.3.2 | MIT OR Apache-2.0 | [license-apache-2.0](rust/windows-future-0.3.2/license-apache-2.0), [license-mit](rust/windows-future-0.3.2/license-mit) |
+| windows-implement | 0.60.2 | MIT OR Apache-2.0 | [license-apache-2.0](rust/windows-implement-0.60.2/license-apache-2.0), [license-mit](rust/windows-implement-0.60.2/license-mit) |
+| windows-interface | 0.59.3 | MIT OR Apache-2.0 | [license-apache-2.0](rust/windows-interface-0.59.3/license-apache-2.0), [license-mit](rust/windows-interface-0.59.3/license-mit) |
+| windows-link | 0.2.1 | MIT OR Apache-2.0 | [license-apache-2.0](rust/windows-link-0.2.1/license-apache-2.0), [license-mit](rust/windows-link-0.2.1/license-mit) |
+| windows-numerics | 0.3.1 | MIT OR Apache-2.0 | [license-apache-2.0](rust/windows-numerics-0.3.1/license-apache-2.0), [license-mit](rust/windows-numerics-0.3.1/license-mit) |
+| windows-result | 0.4.1 | MIT OR Apache-2.0 | [license-apache-2.0](rust/windows-result-0.4.1/license-apache-2.0), [license-mit](rust/windows-result-0.4.1/license-mit) |
+| windows-strings | 0.5.1 | MIT OR Apache-2.0 | [license-apache-2.0](rust/windows-strings-0.5.1/license-apache-2.0), [license-mit](rust/windows-strings-0.5.1/license-mit) |
+| windows-threading | 0.2.1 | MIT OR Apache-2.0 | [license-apache-2.0](rust/windows-threading-0.2.1/license-apache-2.0), [license-mit](rust/windows-threading-0.2.1/license-mit) |

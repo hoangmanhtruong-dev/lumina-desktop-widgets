@@ -103,7 +103,7 @@ pub fn init(root: &Path) {
         "app",
         "INFO",
         &format!(
-            "Lumen v{} started (pid={}, root={})",
+            "Lumina Desktop Widgets v{} started (pid={}, root={})",
             env!("CARGO_PKG_VERSION"),
             std::process::id(),
             root.display()

@@ -60,6 +60,7 @@ pub unsafe fn flush_pending_vsync(frame_started: std::time::Instant) {
                 .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(4))
         });
         if !recently_flushed {
+            let _timing = crate::ui_diagnostics::span(crate::ui_diagnostics::Operation::DwmFlush, 0);
             let _ = windows_sys::Win32::Graphics::Dwm::DwmFlush();
             LAST_DWM_FLUSH.with(|cell| cell.set(Some(std::time::Instant::now())));
         }

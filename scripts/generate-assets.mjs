@@ -163,6 +163,21 @@ export function generateAllAssets(outputDirs) {
     { name: 'SplashScreen.png', w: 620, h: 300, fn: renderSplash },
   ]
 
+  // Scale variants keep tiles and the Store logo sharp on high-DPI displays.
+  // The unsuffixed files stay as the 100% fallback referenced by the manifest.
+  for (const spec of specs.slice()) {
+    if (spec.name === 'SplashScreen.png') continue
+    for (const scale of [200, 400]) {
+      specs.push({
+        name: spec.name.replace('.png', `.scale-${scale}.png`),
+        w: spec.w * scale / 100,
+        h: spec.h * scale / 100,
+        fn: spec.fn,
+      })
+    }
+  }
+  specs.push({ name: 'SplashScreen.scale-200.png', w: 1240, h: 600, fn: renderSplash })
+
   for (const dir of outputDirs) {
     fs.mkdirSync(dir, { recursive: true })
     for (const spec of specs) {
@@ -174,6 +189,33 @@ export function generateAllAssets(outputDirs) {
   }
 }
 
+export function writeStoreListingIcon(file) {
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, createPng(300, 300, renderLuminaIcon))
+}
+
+export function buildRuntimeIcons() {
+  const sizes = [16, 24, 32, 48, 64, 128, 256]
+  const entries = sizes.map(size => ({ size, png: createPng(size, size, renderLuminaIcon) }))
+  const directory = Buffer.alloc(6 + entries.length * 16)
+  directory.writeUInt16LE(1, 2)
+  directory.writeUInt16LE(entries.length, 4)
+  let offset = directory.length
+  for (const [i, { size, png }] of entries.entries()) {
+    const base = 6 + i * 16
+    directory[base] = directory[base + 1] = size === 256 ? 0 : size
+    directory.writeUInt16LE(1, base + 4)
+    directory.writeUInt16LE(32, base + 6)
+    directory.writeUInt32LE(png.length, base + 8)
+    directory.writeUInt32LE(offset, base + 12)
+    offset += png.length
+  }
+  return {
+    tray: entries.find(entry => entry.size === 32).png,
+    executable: Buffer.concat([directory, ...entries.map(entry => entry.png)]),
+  }
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
   const dirs = [
@@ -181,4 +223,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     path.join(root, 'packaging', 'assets')
   ]
   generateAllAssets(dirs)
+  const runtime = buildRuntimeIcons()
+  fs.writeFileSync(path.join(root, 'resources', 'tray.png'), runtime.tray)
+  fs.writeFileSync(path.join(root, 'resources', 'lumen.ico'), runtime.executable)
 }

@@ -15,17 +15,27 @@ mod gpu;
 mod lenses;
 pub mod license;
 mod logger;
+mod ui_diagnostics;
+mod layouts;
+mod monitor_layouts;
+mod locale;
 mod model;
 mod motion;
 include!(concat!(env!("OUT_DIR"), "/widget_modules.rs"));
 mod render;
 mod sampling;
 mod settings_ui;
+mod widget_templates;
 mod startup;
+mod store_pro;
 mod surface;
 mod symbols;
 mod text_prompt;
 mod tray;
+#[cfg(not(feature = "store"))]
+mod update;
+#[cfg(feature = "store")]
+#[path = "update_store.rs"]
 mod update;
 mod widget_header;
 mod widget_interaction;
@@ -59,7 +69,7 @@ fn main() {
             windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
                 std::ptr::null_mut(),
                 model::wide(&error).as_ptr(),
-                model::wide("Lumen").as_ptr(),
+                model::wide("Lumina Desktop Widgets").as_ptr(),
                 windows_sys::Win32::UI::WindowsAndMessaging::MB_OK
                     | windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
             );

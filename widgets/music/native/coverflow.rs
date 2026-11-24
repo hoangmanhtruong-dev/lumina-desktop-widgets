@@ -321,6 +321,17 @@ impl State {
             }
         }
         let d = layout.deck;
+        // Sound wave in the gap between the cards and the deck.
+        let card_bottom = layout.center_y + (layout.card_width + 52.) / 2.;
+        let top = card_bottom + 10.;
+        let bottom = d[1] - 10.;
+        if bottom - top >= 12. {
+            let mid = (top + bottom) / 2.;
+            let half = ((bottom - top) / 2.).min(18.);
+            // Drawn by paint() after the frame is composed, so wave-only
+            // ticks can redraw just this strip (see State::present_wave).
+            self.wave_band = Some([d[0] + 8., mid - half, d[2] - 8., mid + half]);
+        }
         let live_nested =
             crate::widget_interaction::use_live_nested_glass(self.hwnd, self.moving, self.resizing);
         if !live_nested {
