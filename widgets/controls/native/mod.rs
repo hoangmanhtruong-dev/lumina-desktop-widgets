@@ -4,6 +4,9 @@ mod live_audio;
 mod media;
 mod media_card;
 mod brightness;
+mod extra_cards;
+mod mixer;
+mod quick;
 mod display_restore;
 pub(crate) use display_restore::external_monitor_active;
 mod icons;
@@ -84,6 +87,11 @@ enum Action {
     Outputs(usize),
     /// A button on the Now Playing card.
     Media(usize, media_card::MediaHit),
+    /// App volume card: the slider and the name/speaker (mute) of row n.
+    AppSlider(usize, usize),
+    AppMute(usize, usize),
+    /// Quick toggles card: switch n.
+    Quick(usize, usize),
     Slider(usize),
     Edit,
     Add,
@@ -165,6 +173,17 @@ struct State {
     volume_focus: Option<usize>,
     /// Now Playing: SMTC worker, latest sessions, the track fading out, card images.
     media: Option<media::Client>,
+    /// Per-app volume worker and its latest rows.
+    mixer: Option<mixer::Client>,
+    apps: Vec<mixer::AppAudio>,
+    apps_polling: bool,
+    /// Row being dragged (app key, track) and when the last value was sent.
+    app_drag: Option<(String, [f32; 4])>,
+    app_drag_sent: Instant,
+    /// Wi‑Fi/Bluetooth/dark mode worker and state.
+    quick: Option<quick::Client>,
+    quick_state: quick::State,
+    quick_polling: bool,
     media_now: media::Snapshot,
     media_previous: Option<media::MediaSession>,
     media_images: media_card::Images,
@@ -300,6 +319,14 @@ impl Host {
             refit: false,
             volume_focus: None,
             media: None,
+            mixer: None,
+            apps: vec![],
+            apps_polling: false,
+            app_drag: None,
+            app_drag_sent: Instant::now(),
+            quick: None,
+            quick_state: quick::State::default(),
+            quick_polling: false,
             media_now: Default::default(),
             media_previous: None,
             media_images: Default::default(),
@@ -358,6 +385,12 @@ impl Host {
             let client = media::Client::start();
             client.attach(hwnd);
             state.borrow_mut().media = Some(client);
+            let mixer = mixer::Client::start();
+            mixer.attach(hwnd);
+            state.borrow_mut().mixer = Some(mixer);
+            let quick = quick::Client::start();
+            quick.attach(hwnd);
+            state.borrow_mut().quick = Some(quick);
             // Fn keys and Windows report brightness changes here (current value
             // is also sent right after registering). DEVICE_NOTIFY_WINDOW_HANDLE = 0.
             state.borrow_mut().brightness_note = windows_sys::Win32::System::Power::RegisterPowerSettingNotification(
@@ -1128,6 +1161,7 @@ impl State {
     }
     unsafe fn hide(&mut self) {
         self.volume_focus = None;
+        self.sync_extra_workers(false, false);
         self.config.open = false;
         self.save();
         KillTimer(self.hwnd, 1);
@@ -1594,8 +1628,8 @@ impl State {
                         } else {
                             return;
                         }
-                    } else if c.kind == Kind::Media {
-                        // The card body has no action; its buttons are Action::Media.
+                    } else if matches!(c.kind, Kind::Media | Kind::Apps | Kind::Toggles) {
+                        // The card body has no action; its parts have their own.
                     } else {
                         let (on, _, available) = self.info(&c);
                         if available {
@@ -1606,6 +1640,18 @@ impl State {
                     }
                 }
             }
+            Action::AppMute(_, i) => {
+                if !self.editing {
+                    self.toggle_app_mute(i);
+                }
+            }
+            Action::Quick(_, i) => {
+                if !self.editing {
+                    self.toggle_switch(i);
+                }
+            }
+            // Dragging is handled by the mouse messages.
+            Action::AppSlider(..) => {}
             Action::Outputs(i) => {
                 if !self.editing {
                     self.picker = Some(i);
@@ -1756,8 +1802,10 @@ impl State {
                 if let Some(pk) = prev_kind {
                     x += if pk != item.kind { 14. } else { 8. };
                 }
-                let width = if item.kind == Kind::Media {
+                let width = if matches!(item.kind, Kind::Media | Kind::Apps) {
                     (w - 2. * pad).min(240.)
+                } else if item.kind == Kind::Toggles {
+                    (w - 2. * pad).min(204.)
                 } else if item.kind.is_volume() {
                     (w - 2. * pad).min(160.)
                 } else {
@@ -1793,7 +1841,7 @@ impl State {
         let mut prev_kind: Option<Kind> = None;
         for idx in 0..items.len() {
             let kind = items[idx].kind;
-            let span = if kind.is_volume() || kind == Kind::Media { cols } else { 1 };
+            let span = if kind.is_volume() || matches!(kind, Kind::Media | Kind::Apps | Kind::Toggles) { cols } else { 1 };
             let kind_changed = prev_kind.is_some_and(|pk| pk != kind);
             if !row.is_empty() && (kind_changed || col + span > cols) {
                 flush_row(&mut row, &mut y, &mut items);
@@ -1802,7 +1850,9 @@ impl State {
                     y += 8.;
                 }
             }
-            let ih = if kind == Kind::Media {
+            let ih = if let Some(h) = model::extra_height(kind, self.apps.len(), true) {
+                h
+            } else if kind == Kind::Media {
                 if self.media_now.current().is_some() { 112. } else { 56. }
             } else if kind.is_volume() {
                 64.
@@ -1852,6 +1902,7 @@ impl State {
                 self.snapshot.inputs.len(),
                 self.snapshot.displays.len(),
                 self.media_now.current().is_some() as usize,
+                self.apps.len(),
             ],
             &self.config.design,
         );
@@ -2000,6 +2051,7 @@ impl State {
                 None => (false, crate::locale::tr("Nothing playing", "Không có gì đang phát").into(), true),
             },
             Kind::Source => (false, "DDC/CI input selection".into(), true),
+            Kind::Apps | Kind::Toggles => (false, String::new(), true),
             Kind::Volume | Kind::MicVolume | Kind::Brightness => {
                 let value = self.slider_value(c.kind);
                 (
@@ -2072,6 +2124,10 @@ impl State {
     }
     unsafe fn paint(&mut self) {
         self.sync_display_order();
+        let shown = |k: Kind| !self.manager && self.config.controls.iter().any(|c| c.kind == k);
+        let visible = IsWindowVisible(self.hwnd) != 0;
+        let (apps, toggles) = (visible && shown(Kind::Apps), visible && shown(Kind::Toggles));
+        self.sync_extra_workers(apps, toggles);
         self.media_animating = false;
         self.eq_spot = None;
         self.media_full = Instant::now();
@@ -2399,7 +2455,7 @@ impl State {
                 let hover_amount = motion.sample(now);
                 let mut moving = motion.moving(now);
                 cv.set_text_halo(halo);
-                if !item.kind.is_volume() && item.kind != Kind::Media && !self.editing {
+                if !item.kind.is_volume() && !matches!(item.kind, Kind::Media | Kind::Apps | Kind::Toggles) && !self.editing {
                     let key = format!("compact:{}:{:?}", item.control_index, item.device_index);
                     let held = item.available && self.pressed == Some(action);
                     let (press, pressing) = press_amount(&mut self.hover_motion, &key, held, now, instant);
@@ -2427,6 +2483,23 @@ impl State {
                         cv.round(r, radius, 0xffffff, (32. * hover_amount).round() as u8, false, false);
                     }
                     self.draw_media(&cv, r, item.control_index, media_card::Look { ink, accent, radius });
+                    continue;
+                }
+                if matches!(item.kind, Kind::Apps | Kind::Toggles) {
+                    let radius = ((r[3] - r[1]) / 2.).min(24.);
+                    cv.soft_shadow(r, radius, 14. + 8. * hover_amount, 4., 2.);
+                    self.button_lenses.draw(
+                        &cv,
+                        self.dpi,
+                        r,
+                        accent,
+                        lenses::ENABLED | if light { lenses::LIGHT } else { 0 },
+                    );
+                    if item.kind == Kind::Apps {
+                        self.draw_apps(&cv, r, item.control_index, ink, accent);
+                    } else {
+                        self.draw_toggles(&cv, r, item.control_index, ink, accent);
+                    }
                     continue;
                 }
                 if item.kind.is_volume() {
@@ -3048,7 +3121,7 @@ impl State {
             let hover_amount = motion.sample(now);
             let mut moving = motion.moving(now);
             cv.set_text_halo(halo);
-            if !self.editing && !c.kind.is_volume() && c.kind != Kind::Media {
+            if !self.editing && !c.kind.is_volume() && !matches!(c.kind, Kind::Media | Kind::Apps | Kind::Toggles) {
                 let held = available && self.pressed == Some(action);
                 let (press, pressing) = press_amount(&mut self.hover_motion, &c.id, held, now, instant);
                 moving |= pressing;
@@ -3119,6 +3192,14 @@ impl State {
                     radius,
                 };
                 self.draw_media(&cv, r, tile.index, look);
+                continue;
+            }
+            if c.kind == Kind::Apps {
+                self.draw_apps(&cv, r, tile.index, ink, card_accent);
+                continue;
+            }
+            if c.kind == Kind::Toggles {
+                self.draw_toggles(&cv, r, tile.index, ink, card_accent);
                 continue;
             }
             if c.kind.is_group() {
@@ -4481,6 +4562,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_LBUTTONDOWN => {
             let p = point(lp);
             s.pressed = s.hit(p);
+            if let Some(Action::AppSlider(_, i)) = s.pressed {
+                if !s.editing {
+                    s.begin_app_drag(i, p);
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
             // Arrow keys follow the last volume slider clicked, until clicking elsewhere.
             if !matches!(s.pressed, Some(Action::Slider(_))) {
                 s.volume_focus = None;
@@ -4563,6 +4650,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_MOUSEMOVE => {
             let p = point(lp);
+            if s.app_drag.is_some() {
+                s.move_app_drag(p);
+                InvalidateRect(hwnd, null(), 0);
+                return 0;
+            }
             if let Some((horizontal, grip)) = s.scroll_drag {
                 if let Some((track, thumb, max, _)) = s.scrollbar() {
                     let pos = if horizontal {
@@ -4713,6 +4805,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_LBUTTONUP => {
+            s.end_app_drag();
             s.scroll_drag = None;
             let slider = s.slider.take();
             s.slider_anchor = None;
@@ -4747,6 +4840,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
+            s.end_app_drag();
             s.scroll_drag = None;
             s.moving = None;
             s.slider = None;
@@ -4956,6 +5050,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         m if m == media::MEDIA_CHANGED => {
             s.on_media();
+            0
+        }
+        m if m == mixer::APPS_CHANGED => {
+            s.on_apps_changed();
+            0
+        }
+        m if m == quick::QUICK_CHANGED => {
+            s.on_quick_changed();
             0
         }
         WM_POWERBROADCAST if wp as u32 == PBT_POWERSETTINGCHANGE && lp != 0 => {
@@ -5889,6 +5991,79 @@ mod tests {
                 localize_error("Windows audio API failed (0x80070005)"),
                 crate::locale::tr("Windows audio API failed (0x80070005)", "Windows không đổi được âm thanh (0x80070005)")
             );
+        }
+    }
+    #[test]
+    fn app_volume_and_quick_toggles_cards_render_and_respond() {
+        let _lock = crate::native_ui_test_lock();
+        let _runtime = render::Runtime::start().unwrap();
+        let root = std::env::temp_dir().join(format!("lumen-controls-extras-{}", std::process::id()));
+        unsafe {
+            let shared = Rc::new(RefCell::new(Glass::new(13., 1.)));
+            crate::fusion::init(shared.clone());
+            let host = Host::create(&root, shared.clone(), true, true).unwrap();
+            let mut s = host.state.borrow_mut();
+            s.dpi = 1.;
+            SetWindowPos(s.hwnd, null_mut(), 0, 0, 370, 420, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            s.config.controls = Config::default().controls;
+            s.config.controls.retain(|c| c.kind == Kind::Volume);
+            s.config.add(Kind::Apps, String::new(), String::new());
+            s.config.add(Kind::Toggles, String::new(), String::new());
+            s.config.add(Kind::Apps, String::new(), String::new());
+            assert_eq!(s.config.controls.len(), 3, "one card of each kind");
+            s.snapshot.volume = Some(44.);
+            let app = |key: &str, name: &str, volume, muted, active| mixer::AppAudio {
+                key: key.into(),
+                name: name.into(),
+                volume,
+                muted,
+                active,
+            };
+            s.apps = vec![
+                app("chrome", "Chrome", 80., false, true),
+                app("zalo", "Zalo", 35., true, false),
+                app("system", "System sounds", 100., false, false),
+            ];
+            s.quick_state = quick::State { wifi: Some(true), bluetooth: Some(false), dark: None };
+            let apps_i = s.config.controls.iter().position(|c| c.kind == Kind::Apps).unwrap();
+            let quick_i = s.config.controls.iter().position(|c| c.kind == Kind::Toggles).unwrap();
+            for design in ["cloud", "lumen", "soft-violet", "liquid-pastel", "compact"] {
+                s.config.design = design.into();
+                s.key.clear();
+                s.paint();
+                export_png(&s, &format!("extras-{design}"));
+                for row in 0..3 {
+                    assert!(s.hits.iter().any(|(a, _)| *a == Action::AppSlider(apps_i, row)), "{design}: slider {row}");
+                    assert!(s.hits.iter().any(|(a, _)| *a == Action::AppMute(apps_i, row)), "{design}: mute {row}");
+                }
+                assert!(s.hits.iter().any(|(a, _)| *a == Action::Quick(quick_i, 0)));
+                assert!(s.hits.iter().any(|(a, _)| *a == Action::Quick(quick_i, 1)));
+                assert!(!s.hits.iter().any(|(a, _)| *a == Action::Quick(quick_i, 2)), "{design}: unavailable switch is inert");
+                // Every row target is reachable (not covered by the card body).
+                for (a, r) in s.hits.clone() {
+                    if matches!(a, Action::AppSlider(..) | Action::AppMute(..) | Action::Quick(..)) {
+                        let c = POINT { x: ((r[0] + r[2]) / 2.) as i32, y: ((r[1] + r[3]) / 2.) as i32 };
+                        assert_eq!(s.hit(c), Some(a), "{design}: {a:?} reachable");
+                    }
+                }
+            }
+            // Mute, quick toggle and dragging update at once.
+            s.activate(Action::AppMute(apps_i, 1));
+            assert!(!s.apps[1].muted);
+            s.activate(Action::Quick(quick_i, 1));
+            assert_eq!(s.quick_state.bluetooth, Some(true));
+            s.activate(Action::Quick(quick_i, 2));
+            assert_eq!(s.quick_state.dark, None, "unavailable stays unavailable");
+            let track = s.hits.iter().find_map(|(a, r)| (*a == Action::AppSlider(apps_i, 0)).then_some(*r)).unwrap();
+            let at = |t: f32| POINT { x: (track[0] + 6. + (track[2] - track[0] - 12.) * t) as i32, y: ((track[1] + track[3]) / 2.) as i32 };
+            s.begin_app_drag(0, at(0.25));
+            assert!((s.apps[0].volume - 25.).abs() <= 1.);
+            s.move_app_drag(at(0.6));
+            assert!((s.apps[0].volume - 60.).abs() <= 1.);
+            s.end_app_drag();
+            assert!(s.app_drag.is_none());
+            // The card grows with the app list and the window refits.
+            assert_eq!(model::extra_height(Kind::Apps, 3, false), Some(44. + 36. * 3.));
         }
     }
     #[test]

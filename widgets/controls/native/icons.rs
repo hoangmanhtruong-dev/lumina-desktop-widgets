@@ -109,6 +109,8 @@ fn raster(kind: Kind, waves: u8, color: u32, px: u32) -> Option<Vec<u8>> {
         Kind::Mute => include_str!("../assets/volume-x.svg"),
         Kind::Microphone | Kind::MicVolume => include_str!("../assets/mic.svg"),
         Kind::MicMute => include_str!("../assets/mic-off.svg"),
+        Kind::Apps => include_str!("../assets/volume-2.svg"),
+        Kind::Toggles => r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="12" x="2" y="6" rx="6" ry="6"/><circle cx="16" cy="12" r="2"/></svg>"#,
         Kind::Media => r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>"#,
     }
     .replace("stroke-width=\"2\"", "stroke-width=\"2.25\"");

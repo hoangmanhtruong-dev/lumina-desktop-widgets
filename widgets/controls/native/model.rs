@@ -16,10 +16,16 @@ pub enum Kind {
     Media,
     /// Built-in display brightness (laptop panels, through WMI).
     Brightness,
+    /// Per-app volume (Core Audio sessions of the default output).
+    Apps,
+    /// Wi‑Fi, Bluetooth and dark mode switches.
+    Toggles,
 }
-pub const KINDS: [Kind; 11] = [
+pub const KINDS: [Kind; 13] = [
     Kind::Media,
     Kind::Brightness,
+    Kind::Apps,
+    Kind::Toggles,
     Kind::Volume,
     Kind::Audio,
     Kind::Mute,
@@ -41,6 +47,8 @@ impl Kind {
             Self::Hdr => 5,
             Self::Media => 6,
             Self::Brightness => 7,
+            Self::Apps => 8,
+            Self::Toggles => 9,
         }
     }
     pub fn name(self) -> &'static str {
@@ -56,6 +64,8 @@ impl Kind {
             Self::MicMute => "Microphone mute",
             Self::Media => "Now playing",
             Self::Brightness => "Brightness",
+            Self::Apps => "App volume",
+            Self::Toggles => "Quick toggles",
         }
     }
     /// Card title in the app language.
@@ -75,6 +85,8 @@ impl Kind {
             Self::MicMute => "Tắt micrô",
             Self::Media => "Đang phát",
             Self::Brightness => "Độ sáng",
+            Self::Apps => "Âm lượng ứng dụng",
+            Self::Toggles => "Công tắc nhanh",
         }
     }
     pub fn is_group(self) -> bool {
@@ -374,7 +386,9 @@ impl Config {
             Kind::MicMute => Kind::MicVolume,
             _ => kind,
         };
-        if (kind.is_volume() || kind == Kind::Media) && self.controls.iter().any(|c| c.kind == kind) {
+        if (kind.is_volume() || matches!(kind, Kind::Media | Kind::Apps | Kind::Toggles))
+            && self.controls.iter().any(|c| c.kind == kind)
+        {
             return;
         }
         let target = if kind.is_group() && kind != Kind::Source {
@@ -454,16 +468,25 @@ pub fn manager_layout(
 }
 #[cfg(test)]
 pub fn layout(controls: &[Control], w: f32, h: f32, scroll: f32) -> (Vec<Tile>, f32, bool) {
-    layout_devices(controls, w, h, scroll, [2, 2, 2, 1])
+    layout_devices(controls, w, h, scroll, [2, 2, 2, 1, 2])
 }
 pub fn layout_devices(
     controls: &[Control],
     w: f32,
     h: f32,
     scroll: f32,
-    counts: [usize; 4],
+    counts: [usize; 5],
 ) -> (Vec<Tile>, f32, bool) {
     layout_devices_for_design(controls, w, h, scroll, counts, "lumen")
+}
+/// Heights of the App volume and Quick toggles cards (grid layouts).
+pub fn extra_height(kind: Kind, apps: usize, compact_design: bool) -> Option<f32> {
+    match kind {
+        // Title, then one 36 px row per app (at least the "nothing playing" row).
+        Kind::Apps => Some(44. + 36. * apps.clamp(1, super::mixer::MAX_APPS) as f32),
+        Kind::Toggles => Some(if compact_design { 86. } else { 76. }),
+        _ => None,
+    }
 }
 pub(super) fn compact_device_width(w: f32) -> f32 {
     (w - 60.).clamp(100., 176.)
@@ -474,8 +497,9 @@ pub fn layout_devices_for_design(
     w: f32,
     h: f32,
     scroll: f32,
-    // Device counts (outputs, inputs, displays) and whether media is playing (0/1).
-    counts: [usize; 4],
+    // Device counts (outputs, inputs, displays), whether media is playing (0/1)
+    // and the number of apps with audio.
+    counts: [usize; 5],
     design: &str,
 ) -> (Vec<Tile>, f32, bool) {
     let (top, pad, gap) = (60., 18., 10.);
@@ -501,8 +525,10 @@ pub fn layout_devices_for_design(
             (h - top - pad).clamp(32., 72.)
         };
         for (index, c) in controls.iter().enumerate() {
-            let width = if c.kind == Kind::Media {
+            let width = if matches!(c.kind, Kind::Media | Kind::Apps) {
                 (w - 36.).min(260.)
+            } else if c.kind == Kind::Toggles {
+                (w - 36.).min(204.)
             } else if android_compact {
                 if c.kind.is_volume() {
                     160.
@@ -552,7 +578,7 @@ pub fn layout_devices_for_design(
     };
     let mut col = 0;
     for (index, c) in controls.iter().enumerate() {
-        let span = if c.kind == Kind::Media {
+        let span = if matches!(c.kind, Kind::Media | Kind::Apps | Kind::Toggles) {
             cols
         } else if android_compact {
             if c.kind.is_volume() { cols } else { 1 }
@@ -566,7 +592,9 @@ pub fn layout_devices_for_design(
             col = 0;
         }
         let playing = counts[3] > 0;
-        let height = if c.kind == Kind::Media {
+        let height = if let Some(h) = extra_height(c.kind, counts[4], android_compact) {
+            h
+        } else if c.kind == Kind::Media {
             match (playing, android_compact) {
                 (false, _) => 56.,
                 (true, true) => 112.,
@@ -623,10 +651,10 @@ mod tests {
         }
         assert_eq!(c.controls.len(), 4);
         // Display groups keep their device-count based height; idle Now Playing is a 56 px strip.
-        let (tiles, _, _) = layout_devices(&c.controls, 520., 420., 0., [4, 2, 2, 0]);
+        let (tiles, _, _) = layout_devices(&c.controls, 520., 420., 0., [4, 2, 2, 0, 0]);
         assert_eq!(tiles[3].rect[3] - tiles[3].rect[1], 36. + 34. * 2.);
         assert_eq!(tiles[2].rect[3] - tiles[2].rect[1], 56.);
-        let (tiles, _, _) = layout_devices(&c.controls, 520., 420., 0., [4, 2, 2, 1]);
+        let (tiles, _, _) = layout_devices(&c.controls, 520., 420., 0., [4, 2, 2, 1, 0]);
         assert_eq!(tiles[2].rect[3] - tiles[2].rect[1], 132.);
     }
     #[test]

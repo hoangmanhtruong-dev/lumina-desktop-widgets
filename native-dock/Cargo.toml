@@ -20,7 +20,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 resvg = { version = "0.45", default-features = false }
 sha2 = "0.10"
 zip = { version = "2.4", default-features = false, features = ["deflate"] }
-windows = { version = "0.62.2", features = ["Devices_Geolocation", "Foundation", "Foundation_Collections", "Media_Control", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_System_Com_StructuredStorage", "Services_Store", "Storage_Streams", "Win32_Foundation", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_System_WinRT", "Win32_System_Wmi", "Win32_UI_Shell"] }
+windows = { version = "0.62.2", features = ["Devices_Geolocation", "Devices_Radios", "Foundation", "Foundation_Collections", "Media_Control", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_System_Com_StructuredStorage", "Services_Store", "Storage_Streams", "Win32_Foundation", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_System_WinRT", "Win32_System_Wmi", "Win32_UI_Shell"] }
 windows-collections = "0.3.2"
 windows-future = "0.3.2"
 windows-sys = { version = "0.59", features = [
