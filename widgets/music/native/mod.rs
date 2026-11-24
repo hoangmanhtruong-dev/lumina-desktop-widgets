@@ -12,6 +12,7 @@ mod settings;
 pub(crate) mod smtc;
 mod themes;
 mod view;
+mod youtube;
 mod wave;
 use crate::{
     compositor::{Buffer, WindowShadow},
@@ -139,25 +140,11 @@ impl State {
             }
         }
     }
+    /// YouTube plays in the user's own browser and arrives as a Windows media
+    /// session, so the widget always follows sessions. The YouTube Music
+    /// adapter (`backend`) is no longer started.
     fn use_smtc(&self) -> bool {
-        if crate::license::is_msix_package() {
-            return true;
-        }
-        match self.config.source.as_str() {
-            "smtc" => true,
-            "ytmusic" => false,
-            _ => {
-                if self.latest_smtc.as_ref().is_some_and(|s| s.playing) {
-                    true
-                } else if self.backend_live && self.playback.playing {
-                    false
-                } else if self.latest_smtc.as_ref().is_some_and(|s| s.has_session && s.available) {
-                    !self.backend_live || self.smtc_active
-                } else {
-                    false
-                }
-            }
-        }
+        true
     }
     fn toggle_source(&mut self) {
         if crate::license::is_msix_package() {
@@ -190,7 +177,7 @@ impl State {
                 self.playback.position = 0.0;
                 self.playback.duration = 0.0;
                 self.playback.queue.clear();
-                self.playback.source = "Spotify / Media".into();
+                self.playback.source = "YouTube".into();
                 self.last_cover = None;
             }
         } else if self.backend_live {
@@ -208,7 +195,7 @@ impl State {
             self.playback.position = 0.0;
             self.playback.duration = 0.0;
             self.playback.queue.clear();
-            self.playback.source = "YouTube Music".into();
+            self.playback.source = "YouTube".into();
             self.last_cover = None;
         }
     }
@@ -379,7 +366,15 @@ impl State {
                 self.sync_settings();
             }
             Action::Browse => {
-                if self.use_smtc() {
+                let source = self.playback.source.to_ascii_lowercase();
+                let other_player = self.playback.available
+                    && youtube::browser_of_source(&self.playback.source).is_none()
+                    && !source.is_empty()
+                    && source != "youtube";
+                if !other_player {
+                    // Nothing playing, or YouTube in a browser: open YouTube there.
+                    youtube::open(&self.config.browser, &self.playback.source);
+                } else if self.use_smtc() {
                     let is_spotify = self.playback.source.to_ascii_lowercase().contains("spotify");
                     let uri = if is_spotify {
                         "spotify:".to_string()
@@ -995,7 +990,7 @@ impl Host {
         let hwnd = CreateWindowExW(
             crate::gpu::window_ex_style() | if inspect { 0 } else { WS_EX_TOOLWINDOW },
             class.as_ptr(),
-            wide("Lumina Desktop Widgets · YouTube Music").as_ptr(),
+            wide("Lumina Desktop Widgets · YouTube").as_ptr(),
             WS_POPUP | WS_THICKFRAME,
             rect.left,
             rect.top,
@@ -2040,7 +2035,8 @@ mod tests {
                 }
                 assert_eq!(rows.iter().filter_map(|r|match r {
                     crate::settings_ui::Row::Button{id,..}=>Some(*id),_=>None
-                }).collect::<Vec<_>>(),vec![204],"only the explicit sign-in action is a button; appearance controls remain sliders");
+                }).collect::<Vec<_>>(),Vec::<u32>::new(),"no account buttons; appearance controls remain sliders");
+                assert!(rows.iter().any(|r| matches!(r, crate::settings_ui::Row::Choices { id: 206, .. })), "YouTube browser choice");
                 let revision = shared.borrow().revision();
                 for (id, value) in [(102, 17.), (103, 60.), (104, 27.), (105, 0.)] {
                     assert!(s.apply_setting(crate::settings_ui::Change {
@@ -2483,13 +2479,9 @@ mod tests {
                                 );
                             }
                             if signed_in {
-                                assert_eq!(
-                                    s.buttons
-                                        .iter()
-                                        .filter(|b| b.action == Action::Browse)
-                                        .count(),
-                                    1
-                                );
+                                // The deck's open button, plus the source chip when the header has room.
+                                let browse = s.buttons.iter().filter(|b| b.action == Action::Browse).count();
+                                assert!((1..=2).contains(&browse), "{design}: {browse} open-YouTube targets");
                             }
                         }
                         for button in &s.buttons {
@@ -2722,7 +2714,7 @@ mod tests {
     }
 
     #[test]
-    fn source_toggle_switches_between_auto_smtc_and_ytmusic() {
+    fn browser_media_sessions_drive_the_youtube_widget() {
         let _ui = crate::native_ui_test_lock();
         unsafe {
             let _runtime = render::Runtime::start().unwrap();
@@ -2737,15 +2729,14 @@ mod tests {
             .unwrap();
             {
                 let mut s = host.state.borrow_mut();
-                assert_eq!(s.config.source, "auto");
-
-                // 1. Initial auto mode without playback
-                assert!(!s.use_smtc());
-
-                // 2. Toggle to SMTC
-                s.activate(Action::ToggleSource, 0.);
-                assert_eq!(s.config.source, "smtc");
+                // YouTube in the user's browser arrives as a media session:
+                // the widget always follows sessions; the browser is configurable.
                 assert!(s.use_smtc());
+                assert_eq!(s.config.browser, "auto");
+                s.apply_setting(crate::settings_ui::Change { id: 206, value: crate::settings_ui::Value::Choice("chrome".into()) });
+                assert_eq!(s.config.browser, "chrome");
+                s.apply_setting(crate::settings_ui::Change { id: 206, value: crate::settings_ui::Value::Choice("firefox".into()) });
+                assert_eq!(s.config.browser, "chrome", "unknown browsers are ignored");
 
                 // 3. Receive SMTC playback from Spotify
                 let smtc = smtc::SmtcState {
@@ -2812,21 +2803,13 @@ mod tests {
                 s.accept_smtc(&smtc2); // smtc2 has position 5.0
                 assert!((s.playback.position - 150.0).abs() < 0.1, "Seeking must debounce stale incoming SMTC position reports");
 
-                // 4. Toggle to YouTube Music (clean idle state without stale track info)
-                s.activate(Action::ToggleSource, 0.);
-                assert_eq!(s.config.source, "ytmusic");
-                assert!(!s.use_smtc());
-                assert_eq!(s.playback.title, "");
-                assert_eq!(s.playback.artist, "");
-                assert_eq!(s.playback.source, "YouTube Music");
-
-                // 5. Toggle back to Auto
-                s.activate(Action::ToggleSource, 0.);
-                assert_eq!(s.config.source, "auto");
-
-                // In auto mode, if SMTC is playing, use_smtc should be true
-                s.latest_smtc = Some(smtc2.clone());
-                assert!(s.use_smtc());
+                // A YouTube tab in Cốc Cốc shows its browser on the source chip.
+                let mut tab = smtc2.clone();
+                tab.title = "Video".into();
+                tab.source_app = smtc::friendly_source_name("CocCoc.Browser");
+                s.accept_smtc(&tab);
+                assert_eq!(s.playback.source, "Cốc Cốc");
+                assert_eq!(youtube::browser_of_source(&s.playback.source), Some("coccoc"));
             }
             drop(host);
             std::fs::remove_dir_all(root).unwrap();

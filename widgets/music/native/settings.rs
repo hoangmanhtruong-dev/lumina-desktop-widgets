@@ -8,25 +8,20 @@ impl State {
         crate::surface::color(&self.config.palette, self.glass.borrow().wallpaper_accent())
     }
     pub(super) fn settings_rows(&self) -> Vec<Row> {
-        let mut rows = if crate::license::is_msix_package() {
-            vec![
-                Row::section(crate::locale::tr("Audio Source", "Nguồn âm thanh")),
-                Row::note(crate::locale::tr("Uses active Windows media sessions. Start playback in a compatible player.", "Dùng phiên phát nhạc đang hoạt động của Windows. Hãy bắt đầu phát trong một trình phát tương thích.")),
-            ]
-        } else {
-            vec![
-                    Row::section(crate::locale::tr("Audio Source", "Nguồn âm thanh")),
-                    Row::choices(205, crate::locale::tr("Playback source", "Nguồn phát"), &self.config.source, vec![
-                        Choice::new("auto", crate::locale::tr("Auto detect", "Tự nhận diện"), None),
-                        Choice::new("smtc", "Universal Media / Spotify", None),
-                        Choice::new("ytmusic", "YouTube Music", None),
-                    ]),
-                    Row::note(crate::locale::tr("Auto detects active playback from Spotify, VLC, Windows Media, or YouTube Music.", "Tự nhận diện nội dung đang phát từ Spotify, VLC, Windows Media hoặc YouTube Music.")),
-                    Row::section(crate::locale::tr("Account", "Tài khoản")),
-                    Row::accent_button(204, if self.playback.signed_in { crate::locale::tr("Sign out of YouTube Music", "Đăng xuất YouTube Music") } else { crate::locale::tr("Sign in to YouTube Music", "Đăng nhập YouTube Music") }, 0x0000ff),
-                    Row::note(if self.playback.signed_in { crate::locale::tr("Sign out clears the session only in Music's dedicated browser profile.", "Đăng xuất chỉ xoá phiên trong hồ sơ trình duyệt riêng của Nhạc.") } else { crate::locale::tr("Sign in in the browser, close it, then press Play to reconnect.", "Đăng nhập trong trình duyệt, đóng nó, rồi nhấn Phát để kết nối lại.") }),
-            ]
-        };
+        // YouTube plays in the user's own browser and arrives as a Windows
+        // media session; only the browser that opens it is configurable.
+        let mut rows = vec![
+            Row::section("YouTube"),
+            Row::choices(206, crate::locale::tr("Open YouTube in", "Mở YouTube bằng"), &self.config.browser, vec![
+                Choice::new("auto", crate::locale::tr("Automatic", "Tự chọn"), None),
+                Choice::new("coccoc", "Cốc Cốc", None),
+                Choice::new("chrome", "Chrome", None),
+            ]),
+            Row::note(crate::locale::tr(
+                "Play a video in Cốc Cốc or Chrome and the widget controls that tab. Automatic uses the browser already playing, then Cốc Cốc, then Chrome.",
+                "Phát video trong Cốc Cốc hoặc Chrome, widget sẽ điều khiển tab đó. Tự chọn dùng trình duyệt đang phát, sau đó Cốc Cốc, rồi Chrome.",
+            )),
+        ];
         rows.extend([
             Row::section(crate::locale::tr("Background", "Nền")),
             Row::slider(102, crate::locale::tr("Glass tint", "Sắc kính"), self.config.tint, 0., 100., "%"),
@@ -115,6 +110,9 @@ impl State {
             }
             (201, Value::Choice(value)) if model::DESIGNS.contains(&value.as_str()) => {
                 self.config.design = value
+            }
+            (206, Value::Choice(value)) if youtube::BROWSERS.contains(&value.as_str()) => {
+                self.config.browser = value;
             }
             (205, Value::Choice(value)) if !crate::license::is_msix_package() && model::SOURCES.contains(&value.as_str()) => {
                 self.config.source = value;

@@ -16,7 +16,10 @@ pub const MIN_SIZE: [i32; 2] = [168, 104];
 pub struct Config {
     pub version: u32,
     pub design: String,
+    /// Legacy playback source; the widget always follows media sessions.
     pub source: String,
+    /// Browser that opens YouTube: "auto", "coccoc" or "chrome".
+    pub browser: String,
     pub position: Option<[i32; 2]>,
     pub size: [i32; 2],
     pub floating: bool,
@@ -35,6 +38,7 @@ impl Default for Config {
             version: 1,
             design: "coverflow".into(),
             source: "auto".into(),
+            browser: "auto".into(),
             position: None,
             size: [491, 479],
             floating: false,
@@ -84,6 +88,9 @@ impl Config {
         }
         if !SOURCES.contains(&config.source.as_str()) {
             config.source = "auto".into();
+        }
+        if !super::youtube::BROWSERS.contains(&config.browser.as_str()) {
+            config.browser = "auto".into();
         }
         if let Some(palette) = crate::surface::normalize(&config.palette) {
             config.palette = palette;

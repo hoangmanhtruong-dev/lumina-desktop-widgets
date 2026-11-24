@@ -43,6 +43,8 @@ pub fn friendly_source_name(id: &str) -> String {
         "VLC".into()
     } else if lower.contains("zunemusic") || lower.contains("media.player") || lower.contains("wmplayer") {
         "Windows Media".into()
+    } else if lower.contains("coccoc") {
+        "Cốc Cốc".into()
     } else if lower.contains("chrome") {
         "Chrome".into()
     } else if lower.contains("msedge") || lower.contains("edge") {
@@ -383,6 +385,26 @@ unsafe fn session_status(session: &ComPtr) -> i32 {
     status
 }
 
+unsafe fn session_app_id(session: &ComPtr) -> String {
+    type GetAppIdFn = unsafe extern "system" fn(*mut c_void, *mut HString) -> i32;
+    let get_app_id: GetAppIdFn = std::mem::transmute(session.slot(6));
+    let mut hs: HString = null_mut();
+    if get_app_id(session.as_ptr(), &mut hs) >= 0 {
+        hstring_to_string(hs)
+    } else {
+        String::new()
+    }
+}
+/// Browser tabs (YouTube in Cốc Cốc/Chrome) win ties with other players in
+/// the same state; a playing app still beats a paused tab.
+fn browser_bonus(app_id: &str) -> i32 {
+    let lower = app_id.to_ascii_lowercase();
+    if lower.contains("coccoc") || lower.contains("chrome") {
+        5
+    } else {
+        0
+    }
+}
 unsafe fn session_score(session: &ComPtr, is_current: bool) -> i32 {
     let status = session_status(session);
     let base = match status {
@@ -391,7 +413,7 @@ unsafe fn session_score(session: &ComPtr, is_current: bool) -> i32 {
         1 => 10,      // Opened
         _ => 1,       // Stopped / Closed / None
     };
-    base + if is_current { 2 } else { 0 }
+    base + browser_bonus(&session_app_id(session)) + if is_current { 2 } else { 0 }
 }
 
 unsafe fn get_best_session(manager: &ComPtr) -> Option<ComPtr> {

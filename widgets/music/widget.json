@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "id": "music",
-  "name": "YouTube Music",
-  "description": "Your music player and library.",
+  "name": "YouTube",
+  "description": "YouTube in Cốc Cốc or Chrome.",
   "icon": "music",
   "accent": "#ff375f",
   "order": 10,

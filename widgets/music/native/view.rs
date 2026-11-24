@@ -324,32 +324,26 @@ impl State {
 
         let max_right = w - 74.;
         if !crate::license::is_msix_package() && left_cursor + 48. <= max_right {
-            let label = if smtc_mode {
-                if !self.playback.source.is_empty() {
-                    format!("♫ {}", self.playback.source)
-                } else {
-                    "♫ Media".to_string()
-                }
-            } else if self.config.source == "auto" {
-                "♫ Auto".to_string()
+            // Which browser is playing; clicking opens YouTube there.
+            let text = if !self.playback.source.is_empty() && self.playback.source != "YouTube" {
+                format!("▶ {}", self.playback.source)
             } else {
-                "▶ YT Music".to_string()
+                "▶ YouTube".to_string()
             };
-            let text = format!("{label} ▾");
             let text_len = text.len() as f32;
             let pill_w = (text_len * 6.5 + 18.).clamp(54., 116.).min(max_right - left_cursor);
             if pill_w >= 48. {
                 let r = [left_cursor, 14., left_cursor + pill_w, 38.];
                 let c = Canvas::new(dc, self.dpi);
-                let hover = self.hover == Some(Action::ToggleSource);
-                let down = self.pressed == Some(Action::ToggleSource);
+                let hover = self.hover == Some(Action::Browse);
+                let down = self.pressed == Some(Action::Browse);
                 let alpha = if down { 220 } else if hover { 160 } else { 100 };
                 c.round(r, 12., self.surface_color(), alpha, false, false);
                 c.coating(r, 12.);
                 c.text(&text, r, 9.5, true, self.ink, 1);
                 self.buttons.push(Button {
                     rect: r,
-                    action: Action::ToggleSource,
+                    action: Action::Browse,
                 });
             }
         }
