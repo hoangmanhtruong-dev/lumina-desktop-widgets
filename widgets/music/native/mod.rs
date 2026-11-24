@@ -1768,6 +1768,137 @@ mod tests {
             assert_eq!(IsWindowVisible(hwnd), 0);
         }
     }
+    #[test]
+    fn coverflow_flows_once_when_the_new_track_arrives_in_the_pressed_direction() {
+        let _ui = crate::native_ui_test_lock();
+        unsafe {
+            let _runtime = render::Runtime::start().unwrap();
+            let glass = Rc::new(RefCell::new(Glass::new(13., 1.)));
+            let host = Host::create(&test_root("skip-direction"), glass, true, true).unwrap();
+            let mut s = host.state.borrow_mut();
+            s.config.design = "coverflow".into();
+            s.config.source = "auto".into();
+            let track = |title: &str| smtc::SmtcState {
+                has_session: true,
+                available: true,
+                playing: true,
+                title: title.into(),
+                artist: "Artist".into(),
+                source_app: "Chrome".into(),
+                source_title: "Chrome".into(),
+                duration: 200.,
+                can_next: true,
+                can_previous: true,
+                ..Default::default()
+            };
+            s.accept_smtc(&track("One"));
+            s.coverflow_anim = None;
+            // Next: nothing moves until the player reports the new track.
+            s.activate(Action::Next, 0.);
+            assert!(s.coverflow_anim.is_none(), "no flow on the press itself");
+            s.accept_smtc(&track("Two"));
+            let offset = s.coverflow_anim.expect("flows when the track changes").offset;
+            assert!((offset - 1.).abs() < 0.01, "one step forward, got {offset}");
+            // Chrome's placeholder between tracks is ignored after a press.
+            s.coverflow_anim = None;
+            s.activate(Action::Previous, 0.);
+            let mut placeholder = track("Chrome Audio");
+            placeholder.artist.clear();
+            s.accept_smtc(&placeholder);
+            assert_eq!(s.playback.title, "Two");
+            // Previous to a track SMTC history has never seen: still flows backwards.
+            s.accept_smtc(&track("Zero"));
+            let offset = s.coverflow_anim.expect("flows on previous").offset;
+            assert!((offset + 1.).abs() < 0.01, "one step back, got {offset}");
+            assert!(s.skip_hint.is_none(), "the press is consumed");
+        }
+    }
+    /// Coverflow with the sound wave: exports a picture and compares a full
+    /// paint with a wave-only update. Preview data only; no media session.
+    #[test]
+    #[ignore = "timing/visual diagnostic; run with --release and LUMEN_MUSIC_CAPTURE_DIR"]
+    fn coverflow_wave_capture_and_cost() {
+        let _ui = crate::native_ui_test_lock();
+        unsafe {
+            let _runtime = render::Runtime::start().unwrap();
+            let glass = Rc::new(RefCell::new(Glass::new(13., 1.)));
+            glass.borrow_mut().refresh();
+            let host = Host::create(&test_root("wave-capture"), glass, true, true).unwrap();
+            let hwnd = host.hwnd();
+            let dpi = host.state.borrow().dpi;
+            SetWindowPos(hwnd, null_mut(), 100, 100, (560. * dpi) as i32, (480. * dpi) as i32, SWP_NOZORDER | SWP_NOACTIVATE);
+            let mut s = host.state.borrow_mut();
+            s.playback = Playback {
+                video_id: "preview0002".into(),
+                title: "Music preview".into(),
+                artist: "Wave capture".into(),
+                art: Some("capture-2".into()),
+                available: true,
+                playing: true,
+                can_next: true,
+                can_previous: true,
+                position: 84.,
+                duration: 225.,
+                queue: (0..5)
+                    .map(|i| model::Track {
+                        video_id: format!("preview{i:04}"),
+                        title: format!("Preview track {}", i + 1),
+                        artist: "Preview".into(),
+                        thumb: format!("capture-{i}"),
+                        selected: i == 2,
+                    })
+                    .collect(),
+                ..Playback::default()
+            };
+            for i in 0..5 {
+                let pixels: Vec<u8> = (0..128 * 128)
+                    .flat_map(|n| [40 + (n % 128) as u8, 60 + (n / 128) as u8, 70 + i as u8 * 30, 255])
+                    .collect();
+                s.images.insert(format!("capture-{i}"), Image::from_rgba(128, 128, pixels).unwrap());
+            }
+            s.config.design = "coverflow".into();
+            s.config.queue = false;
+            // A beat-like level history.
+            for k in 0..40 {
+                s.wave.push(((k as f32 * 0.7).sin() * 0.5 + 0.5).powi(2));
+            }
+            s.paint();
+            assert!(s.wave_band.is_some(), "the wave has room at 560x480");
+            if let Some(folder) = std::env::var_os("LUMEN_MUSIC_CAPTURE_DIR") {
+                let folder = PathBuf::from(folder);
+                std::fs::create_dir_all(&folder).unwrap();
+                let frame = s.frame.as_ref().unwrap();
+                let mut rgba = frame.snapshot();
+                for p in rgba.chunks_exact_mut(4) {
+                    p.swap(0, 2);
+                    let a = p[3] as u32;
+                    if a > 0 {
+                        for v in &mut p[..3] {
+                            *v = ((*v as u32 * 255 + a / 2) / a).min(255) as u8;
+                        }
+                    }
+                }
+                image::RgbaImage::from_raw(frame.width as u32, frame.height as u32, rgba)
+                    .unwrap()
+                    .save(folder.join("music-coverflow-wave.png"))
+                    .unwrap();
+            }
+            let started = Instant::now();
+            for _ in 0..30 {
+                s.paint();
+            }
+            let full = started.elapsed().as_secs_f64() * 1000. / 30.;
+            let started = Instant::now();
+            let mut fast = 0;
+            for k in 0..30 {
+                s.wave.push((k as f32 * 0.3).sin().abs());
+                fast += s.present_wave() as u32;
+            }
+            let strip = started.elapsed().as_secs_f64() * 1000. / 30.;
+            eprintln!("full paint {full:.2} ms, wave-only {strip:.2} ms ({fast}/30 fast)");
+            assert_eq!(fast, 30, "wave ticks take the strip-only path");
+        }
+    }
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     struct ReentryProbe {
         state: *const RefCell<State>,
