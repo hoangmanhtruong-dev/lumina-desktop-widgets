@@ -64,6 +64,8 @@ const WIDGET_REDRAW: u32 = WM_APP + 4;
 const MOTION_FRAME: u32 = WM_APP + 7;
 const WALLPAPER_READY: u32 = WM_APP + 20;
 const STARTUP_WIDGET: u32 = WM_APP + 21;
+/// A background launch finished: wparam = ShellExecute result.
+const LAUNCH_DONE: u32 = WM_APP + 22;
 const SEARCH_ID: usize = 100;
 const PIN_TIMER: usize = 1;
 const SMOKE_TIMER: usize = 2;
@@ -140,6 +142,8 @@ struct App {
     last_open: Option<(String, f64)>,
     open_busy_until: f64,
     pending_launch: Option<String>,
+    /// Name of the app a background launch is opening.
+    launching: Option<String>,
     caret_on: bool,
     hwnd: HWND,
     settings: Option<crate::settings_ui::Host>,
@@ -1147,24 +1151,37 @@ impl App {
             return;
         };
         let target = launch_target(item);
-        let parameters = item.args.as_ref().map(wide);
-        let cwd = item.cwd.as_ref().map(wide);
-        // Open a user-selected catalog item through the Windows shell; no command
-        // interpreter or string-built command line is introduced by the host.
-        let result = ShellExecuteW(
-            hwnd,
-            wide("open").as_ptr(),
-            wide(&target).as_ptr(),
-            parameters.as_ref().map_or(null(), |s| s.as_ptr()),
-            cwd.as_ref().map_or(null(), |s| s.as_ptr()),
-            SW_SHOWNORMAL,
-        ) as isize;
-        self.status = if result <= 32 {
-            format!("Could not open {} (Windows error {result})", item.name)
-        } else {
-            format!("Opened {}", item.name)
-        };
-        InvalidateRect(hwnd, null(), 0);
+        let parameters = item.args.clone();
+        let cwd = item.cwd.clone();
+        self.launching = Some(item.name.clone());
+        // The app we start may take the foreground from our thread.
+        windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX);
+        let notify = hwnd as usize;
+        // ShellExecute can block for seconds (slow handlers, network paths,
+        // UAC); run it off the UI thread so the dock and widgets stay live.
+        // Opens a user-selected catalog item through the Windows shell; no
+        // command interpreter or string-built command line is introduced.
+        let spawned = std::thread::Builder::new()
+            .name("lumen-launch".into())
+            .spawn(move || {
+                let _com = ComGuard::new();
+                let parameters = parameters.as_ref().map(wide);
+                let cwd = cwd.as_ref().map(wide);
+                let result = ShellExecuteW(
+                    null_mut(),
+                    wide("open").as_ptr(),
+                    wide(&target).as_ptr(),
+                    parameters.as_ref().map_or(null(), |s| s.as_ptr()),
+                    cwd.as_ref().map_or(null(), |s| s.as_ptr()),
+                    SW_SHOWNORMAL,
+                ) as isize;
+                PostMessageW(notify as HWND, LAUNCH_DONE, result as usize, 0);
+            });
+        if spawned.is_err() {
+            self.launching = None;
+            self.status = crate::locale::tr("Could not start the app", "Không mở được ứng dụng").into();
+            InvalidateRect(hwnd, null(), 0);
+        }
     }
     unsafe fn add_files(&mut self, hwnd: HWND) {
         let mut buffer = vec![0u16; 32768];
@@ -1516,12 +1533,17 @@ impl App {
         BeginPaint(hwnd, &mut ps);
         let mut client: RECT = zeroed();
         GetClientRect(hwnd, &mut client);
-        let mut frame = self
+        // A 0×0 client (minimised, display change) or exhausted GDI memory
+        // yields no buffer: skip this frame instead of crashing.
+        let Some(mut frame) = self
             .frame
             .take()
             .filter(|f| f.width == client.right && f.height == client.bottom && f.dpi == self.dpi)
             .or_else(|| crate::compositor::Buffer::new(client.right, client.bottom, self.dpi, 34.))
-            .expect("native paint buffer");
+        else {
+            EndPaint(hwnd, &ps);
+            return;
+        };
         let dc = frame.dc;
         let mut p = palette(self.dock.light);
         self.paint_time = now;
@@ -1700,10 +1722,11 @@ impl App {
                     .filter(|f| {
                         f.width == client.right && f.height == client.bottom && f.dpi == self.dpi
                     })
-                    .or_else(|| crate::compositor::Buffer::plain(client.right, client.bottom, self.dpi))
-                    .unwrap();
-                cache.copy_from(dc);
-                self.background = Some(cache);
+                    .or_else(|| crate::compositor::Buffer::plain(client.right, client.bottom, self.dpi));
+                if let Some(cache) = cache {
+                    cache.copy_from(dc);
+                    self.background = Some(cache);
+                }
             }
             self.background_key = if self.resize_drag.is_some() || moving {
                 String::new()
@@ -2012,13 +2035,14 @@ impl App {
                 .list_base
                 .take()
                 .filter(|b| b.width == frame.width && b.height == frame.height && b.dpi == self.dpi)
-                .or_else(|| crate::compositor::Buffer::plain(frame.width, frame.height, self.dpi))
-                .unwrap();
-            if !reused_header {
-                base.copy_from(dc);
-                self.list_base_key = header_key;
+                .or_else(|| crate::compositor::Buffer::plain(frame.width, frame.height, self.dpi));
+            if let Some(base) = &base {
+                if !reused_header {
+                    base.copy_from(dc);
+                    self.list_base_key = header_key;
+                }
             }
-            Some(base)
+            base
         } else {
             self.list_base = None;
             self.list_base_key.clear();
@@ -2692,7 +2716,9 @@ unsafe extern "system" fn wndproc(
             0
         }
         WM_SETTINGCHANGE | WM_THEMECHANGED | 0x0320 => {
-            let _ = app.glass.borrow_mut().refresh();
+            // A new wallpaper is decoded in the background; WALLPAPER_READY
+            // then refreshes every widget.
+            let _ = app.glass.borrow_mut().refresh_async(hwnd, WALLPAPER_READY);
             app.notify_wallpaper_changed(hwnd);
             DefWindowProcW(hwnd, message, wparam, lparam)
         }
@@ -3164,6 +3190,22 @@ unsafe extern "system" fn wndproc(
             }
             0
         }
+        LAUNCH_DONE => {
+            let result = wparam as isize;
+            let name = app.launching.take().unwrap_or_default();
+            app.status = if result <= 32 {
+                format!(
+                    "{} {name} ({} {result})",
+                    crate::locale::tr("Could not open", "Không mở được"),
+                    crate::locale::tr("Windows error", "lỗi Windows")
+                )
+            } else {
+                format!("{} {name}", crate::locale::tr("Opened", "Đã mở"))
+            };
+            app.status_ticks = 0;
+            InvalidateRect(hwnd, null(), 0);
+            0
+        }
         WM_TIMER if wparam == LAUNCH_TIMER => {
             KillTimer(hwnd, LAUNCH_TIMER);
             if let Some(id) = app.pending_launch.take() {
@@ -3258,7 +3300,7 @@ unsafe extern "system" fn wndproc(
                     InvalidateRect(hwnd, null(), 0);
                 }
             }
-            let refreshed = app.glass.borrow_mut().refresh();
+            let refreshed = app.glass.borrow_mut().refresh_async(hwnd, WALLPAPER_READY);
             if refreshed {
                 app.notify_wallpaper_changed(hwnd);
             }
@@ -3497,6 +3539,7 @@ pub fn run() -> Result<(), String> {
             last_open: None,
             open_busy_until: 0.,
             pending_launch: None,
+            launching: None,
             caret_on: true,
             hwnd: null_mut(),
             settings: None,
