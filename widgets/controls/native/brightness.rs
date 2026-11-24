@@ -29,6 +29,8 @@ impl Var {
     fn empty() -> Self {
         Self(VARIANT::default())
     }
+    /// A WMI integer argument. WMI wants CIM `uint8` as `VT_UI1` and CIM
+    /// `uint32` as `VT_I4`; `VT_UI4` fails with WBEM_E_TYPE_MISMATCH.
     fn uint(value: u32, one_byte: bool) -> Self {
         let mut v = VARIANT::default();
         unsafe {
@@ -37,8 +39,8 @@ impl Var {
                 inner.vt = VT_UI1;
                 inner.Anonymous.bVal = value as u8;
             } else {
-                inner.vt = VT_UI4;
-                inner.Anonymous.ulVal = value;
+                inner.vt = VT_I4;
+                inner.Anonymous.lVal = value as i32;
             }
         }
         Self(v)
@@ -145,6 +147,30 @@ impl Brightness {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Write diagnostic that leaves the screen unchanged: sets the current level again.
+    #[test]
+    #[ignore = "writes this machine's display brightness (same value)"]
+    fn built_in_panel_brightness_writes_the_current_level_back() {
+        unsafe {
+            use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+            let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            if let Some(b) = Brightness::connect() {
+                if let Some(level) = b.read() {
+                    let started = std::time::Instant::now();
+                    let result = b.set(level);
+                    eprintln!(
+                        "WMI set {level} -> {result:?} in {:.0} ms",
+                        started.elapsed().as_secs_f64() * 1000.
+                    );
+                    assert_eq!(result, Ok(level));
+                    assert!(b.set(f32::NAN).is_err() && b.set(101.).is_err());
+                }
+            }
+            if initialized {
+                CoUninitialize();
+            }
+        }
+    }
     /// Read-only diagnostic: reports whether this machine's panel is supported.
     #[test]
     #[ignore = "queries this machine's display through WMI"]
