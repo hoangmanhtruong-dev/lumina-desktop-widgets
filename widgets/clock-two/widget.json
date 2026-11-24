@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "clock-two",
   "name": "Clock 2",
-  "description": "An independent second clock with its own templates and position.",
+  "description": "Second clock for another time zone",
   "icon": "clock",
   "accent": "#d4af87",
   "order": 41,
