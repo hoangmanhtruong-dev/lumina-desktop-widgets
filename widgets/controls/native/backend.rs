@@ -203,8 +203,10 @@ impl Worker {
                         break;
                     }
                 }
-                // Unregisters both COM callbacks before COM shuts down.
+                // Release every COM object (audio callbacks, WMI) before COM
+                // shuts down; releasing after CoUninitialize can crash.
                 drop(endpoint);
+                drop(bright);
                 if initialized {
                     CoUninitialize();
                 }

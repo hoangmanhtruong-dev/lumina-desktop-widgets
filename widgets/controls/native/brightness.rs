@@ -147,6 +147,74 @@ impl Brightness {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Fn keys/Windows Settings path: a window registered like the widget gets
+    /// GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS when the level changes. Dips the
+    /// panel by 1 % for well under a second and restores it.
+    #[test]
+    #[ignore = "briefly changes this machine's display brightness by 1 %"]
+    fn brightness_changes_reach_a_registered_window() {
+        use std::sync::atomic::{AtomicI32, Ordering};
+        use windows_sys::Win32::{
+            Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+            System::Power::{RegisterPowerSettingNotification, UnregisterPowerSettingNotification, POWERBROADCAST_SETTING},
+            UI::WindowsAndMessaging::*,
+        };
+        static LAST: AtomicI32 = AtomicI32::new(-1);
+        unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if msg == WM_POWERBROADCAST && wp as u32 == PBT_POWERSETTINGCHANGE && lp != 0 {
+                let s = &*(lp as *const POWERBROADCAST_SETTING);
+                if s.PowerSetting.data1 == 0x8ffee2c6 && s.DataLength >= 4 {
+                    LAST.store(std::ptr::read_unaligned(s.Data.as_ptr() as *const u32) as i32, Ordering::SeqCst);
+                }
+                return 1;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        unsafe fn wait_for(level: i32) -> bool {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let mut msg = std::mem::zeroed();
+            while std::time::Instant::now() < until {
+                while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if LAST.load(Ordering::SeqCst) == level {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            false
+        }
+        unsafe {
+            use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+            let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            let Some(b) = Brightness::connect() else { return };
+            let Some(start) = b.read() else { return };
+            let class: Vec<u16> = "LumenBrightnessProbe\0".encode_utf16().collect();
+            let wc = WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: class.as_ptr(), ..std::mem::zeroed() };
+            RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(0, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, 1, 1, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            let note = RegisterPowerSettingNotification(hwnd, &windows_sys::core::GUID::from_u128(BRIGHTNESS_SETTING), 0);
+            assert!(note != 0);
+            let start = start as i32;
+            let initial = wait_for(start);
+            let dip = if start > 0 { start - 1 } else { 1 };
+            let started = std::time::Instant::now();
+            b.set(dip as f32).unwrap();
+            let changed = wait_for(dip);
+            let latency = started.elapsed().as_secs_f64() * 1000.;
+            b.set(start as f32).unwrap();
+            let restored = wait_for(start);
+            UnregisterPowerSettingNotification(note);
+            DestroyWindow(hwnd);
+            eprintln!("initial {initial}, change to {dip}: {changed} after {latency:.0} ms, restored to {start}: {restored}");
+            assert!(changed && restored);
+            drop(b);
+            if initialized {
+                CoUninitialize();
+            }
+        }
+    }
     /// Write diagnostic that leaves the screen unchanged: sets the current level again.
     #[test]
     #[ignore = "writes this machine's display brightness (same value)"]
