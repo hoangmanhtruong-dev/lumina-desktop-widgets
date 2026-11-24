@@ -14,7 +14,7 @@ use windows::{
         Com::{CoCreateInstance, CoSetProxyBlanket, CLSCTX_INPROC_SERVER, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE},
         Wmi::{
             IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
-            WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE,
+            WBEM_FLAG_RETURN_IMMEDIATELY,
         },
     },
 };
@@ -97,7 +97,8 @@ impl Brightness {
             .ok()?;
         let mut row = [None];
         let mut returned = 0;
-        let _ = rows.Next(WBEM_INFINITE, &mut row, &mut returned);
+        // Bounded wait: a stuck WMI service must not freeze the controls worker.
+        let _ = rows.Next(2000, &mut row, &mut returned);
         if returned == 0 {
             return None;
         }

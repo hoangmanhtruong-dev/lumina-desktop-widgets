@@ -58,6 +58,25 @@ impl Kind {
             Self::Brightness => "Brightness",
         }
     }
+    /// Card title in the app language.
+    pub fn display_name(self) -> &'static str {
+        crate::locale::tr(self.name(), Self::name_vi(self))
+    }
+    pub fn name_vi(self) -> &'static str {
+        match self {
+            Self::Display => "Màn hình",
+            Self::Hdr => "HDR",
+            Self::Source => "Đầu vào màn hình",
+            Self::Audio => "Đầu ra âm thanh",
+            Self::Volume => "Âm lượng",
+            Self::Mute => "Tắt tiếng",
+            Self::Microphone => "Micrô",
+            Self::MicVolume => "Âm lượng micrô",
+            Self::MicMute => "Tắt micrô",
+            Self::Media => "Đang phát",
+            Self::Brightness => "Độ sáng",
+        }
+    }
     pub fn is_group(self) -> bool {
         matches!(
             self,
@@ -183,6 +202,9 @@ impl Config {
         c.migrate_now_playing();
         c.migrate_brightness();
         c.normalize_groups();
+        for control in &mut c.controls {
+            control.label = Self::localized_label(control.kind, std::mem::take(&mut control.label));
+        }
         c.controls.truncate(40);
         Ok(c)
     }
@@ -324,10 +346,29 @@ impl Config {
             }
         });
     }
+    /// Default titles (English or Vietnamese) follow the app language;
+    /// names the user typed are kept.
+    pub fn localized_label(kind: Kind, label: String) -> String {
+        let defaults = [kind.name(), kind.display_name(), "Displays", "Màn hình", "Now playing", "Đang phát"];
+        let is_default = label.is_empty()
+            || label == kind.name()
+            || label == Kind::name_vi(kind)
+            || (kind == Kind::Display && defaults[2..4].contains(&label.as_str()));
+        if is_default {
+            if kind == Kind::Display {
+                crate::locale::tr("Displays", "Màn hình").to_string()
+            } else {
+                kind.display_name().to_string()
+            }
+        } else {
+            label
+        }
+    }
     pub fn add(&mut self, kind: Kind, target: String, label: String) {
         if kind.retired() {
             return;
         }
+        let label = Self::localized_label(kind, label);
         let kind = match kind {
             Kind::Mute => Kind::Volume,
             Kind::MicMute => Kind::MicVolume,

@@ -44,6 +44,8 @@ enum Request {
     Previous,
     /// Show the next session (when several apps play media).
     Switch,
+    /// Jump to this many seconds into the shown track.
+    Seek(f64),
     Quit,
 }
 
@@ -67,6 +69,9 @@ pub struct MediaSession {
     pub can_toggle: bool,
     pub can_next: bool,
     pub can_previous: bool,
+    pub can_seek: bool,
+    /// Timeline start (seconds); Windows positions are absolute.
+    start: f64,
     /// Seconds into the track when captured; see [`MediaSession::position`].
     position: f64,
     pub duration: f64,
@@ -77,6 +82,21 @@ impl MediaSession {
     /// Identity of the shown track (changes trigger the cross-fade).
     pub fn track_key(&self) -> String {
         format!("{}\u{1}{}\u{1}{}", self.app, self.title, self.artist)
+    }
+    /// Raw Windows app id (AUMID or executable) of the session.
+    pub fn app_id(&self) -> &str {
+        &self.id
+    }
+    /// Optimistic play/pause before Windows confirms it.
+    pub fn set_playing(&mut self, playing: bool) {
+        self.position = self.position();
+        self.captured = Instant::now();
+        self.playing = playing;
+    }
+    /// Optimistic seek before Windows confirms it.
+    pub fn set_position(&mut self, seconds: f64) {
+        self.position = seconds;
+        self.captured = Instant::now();
     }
     /// Playback position now, advancing while playing.
     pub fn position(&self) -> f64 {
@@ -99,6 +119,8 @@ impl MediaSession {
             can_toggle: true,
             can_next: true,
             can_previous: true,
+            can_seek: true,
+            start: 0.,
             position: 42.,
             duration: 200.,
             captured: Instant::now(),
@@ -148,6 +170,11 @@ impl Client {
     }
     pub fn switch(&self) {
         let _ = self.tx.send(Request::Switch);
+    }
+    pub fn seek(&self, seconds: f64) {
+        if seconds.is_finite() && seconds >= 0. {
+            let _ = self.tx.send(Request::Seek(seconds));
+        }
     }
 }
 impl Drop for Client {
@@ -251,6 +278,13 @@ fn run(
                         _ => session.TrySkipPreviousAsync(),
                     };
                     let _ = op.and_then(|op| op.join());
+                }
+            }
+            Request::Seek(seconds) => {
+                let start = last.as_ref().and_then(|s| s.current()).map_or(0., |c| c.start);
+                if let Some(session) = active {
+                    let ticks = ((start + seconds) * 1e7) as i64;
+                    let _ = session.TryChangePlaybackPositionAsync(ticks).and_then(|op| op.join());
                 }
             }
             Request::Switch => {
@@ -404,10 +438,10 @@ fn read_session(session: &Session, id: &str) -> Option<MediaSession> {
     let flag = |f: &dyn Fn(&windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackControls) -> windows::core::Result<bool>| {
         controls.as_ref().and_then(|c| f(c).ok()).unwrap_or(false)
     };
-    let (mut position, mut duration) = (0., 0.);
+    let (mut position, mut duration, mut start) = (0., 0., 0.);
     if let Ok(t) = session.GetTimelineProperties() {
         let seconds = |d: windows::Foundation::TimeSpan| d.Duration as f64 / 1e7;
-        let start = t.StartTime().map(seconds).unwrap_or(0.);
+        start = t.StartTime().map(seconds).unwrap_or(0.);
         let end = t.EndTime().map(seconds).unwrap_or(0.);
         position = t.Position().map(seconds).unwrap_or(0.) - start;
         duration = (end - start).max(0.);
@@ -433,6 +467,8 @@ fn read_session(session: &Session, id: &str) -> Option<MediaSession> {
         can_toggle: flag(&|c| c.IsPlayPauseToggleEnabled()),
         can_next: flag(&|c| c.IsNextEnabled()),
         can_previous: flag(&|c| c.IsPreviousEnabled()),
+        can_seek: flag(&|c| c.IsPlaybackPositionEnabled()),
+        start,
         position,
         duration,
         captured: Instant::now(),

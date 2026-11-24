@@ -45,6 +45,13 @@ const WALLPAPER_READY: u32 = WM_APP + 179;
 /// Timer for the Now Playing equaliser and progress bar. They are small and
 /// slow, so they redraw at ~20 fps instead of the display's refresh rate.
 const MEDIA_TICK: usize = 4;
+/// Hides the error banner after a while.
+const ERROR_TIMER: usize = 5;
+const ERROR_VISIBLE: Duration = Duration::from_secs(5);
+/// Keeps Now Playing while a session briefly loses its track (YouTube
+/// between videos or during ads), so the card and window do not jump.
+const MEDIA_GRACE: usize = 6;
+const MEDIA_GRACE_MS: u32 = 4000;
 const MEDIA_TICK_MS: u32 = 50;
 /// How long cards take to glide to a new layout.
 const LAYOUT_GLIDE_MS: f64 = 240.;
@@ -165,6 +172,12 @@ struct State {
     media_animating: bool,
     /// [`MEDIA_TICK`] is running.
     media_ticking: bool,
+    /// An empty media update waiting out [`MEDIA_GRACE`].
+    media_grace: Option<media::Snapshot>,
+    /// The error being shown and since when (auto-hide).
+    error_shown: Option<(String, Instant)>,
+    /// Last click (DIPs), for position-dependent targets such as the seek bar.
+    click: [f32; 2],
     /// Equaliser drawn last in this frame: anchor and colour.
     eq_spot: Option<(f32, f32, u32)>,
     /// The frame under the equaliser, for redrawing only that spot.
@@ -292,6 +305,9 @@ impl Host {
             media_images: Default::default(),
             media_animating: false,
             media_ticking: false,
+            media_grace: None,
+            error_shown: None,
+            click: [0., 0.],
             eq_spot: None,
             eq_base: None,
             media_full: Instant::now(),
@@ -453,15 +469,128 @@ fn rgb(r: u32, g: u32, b: u32) -> u32 {
 fn s_media(m: &media::Snapshot) -> Option<(bool, String)> {
     m.current().map(|s| (s.playing, s.title.clone()))
 }
-fn clean_device_name(name: &str) -> String {
+/// Endpoint and adapter parts of a Windows device name:
+/// "Speakers (Realtek(R) Audio)" → ("Speakers", Some("Realtek(R) Audio")).
+fn device_parts(name: &str) -> (String, Option<String>) {
     let t = name.trim();
     if let (Some(open), Some(rest)) = (t.find(" ("), t.strip_suffix(')')) {
-        let inner = rest[open + 2..].trim();
-        if !inner.is_empty() {
-            return inner.to_string();
+        let endpoint = t[..open].trim();
+        let adapter = rest[open + 2..].trim();
+        if !endpoint.is_empty() && !adapter.is_empty() {
+            return (endpoint.to_string(), Some(adapter.to_string()));
         }
     }
-    t.to_string()
+    (t.to_string(), None)
+}
+/// Short device label: the endpoint ("Speakers", "Headphones", "LG TV"),
+/// plus the adapter only when another device has the same endpoint name.
+fn device_label(name: &str, all: &[backend::Device]) -> String {
+    let (endpoint, adapter) = device_parts(name);
+    let shared = all
+        .iter()
+        .filter(|d| device_parts(&d.name).0.eq_ignore_ascii_case(&endpoint))
+        .count()
+        > 1;
+    match adapter {
+        Some(adapter) if shared => format!("{endpoint} · {adapter}"),
+        _ => endpoint,
+    }
+}
+/// Worker errors are English; show them in the app language.
+fn localize_error(error: &str) -> String {
+    const VI: &[(&str, &str)] = &[
+        ("Audio device is no longer connected", "Thiết bị âm thanh đã bị ngắt kết nối"),
+        ("No default audio device is available", "Không có thiết bị âm thanh mặc định"),
+        ("Windows audio API failed", "Windows không đổi được âm thanh"),
+        ("Windows returned an empty audio interface", "Windows không trả về thiết bị âm thanh"),
+        ("Brightness control is unavailable", "Không điều khiển được độ sáng"),
+        ("This display does not support brightness control", "Màn hình này không hỗ trợ chỉnh độ sáng"),
+        ("Windows brightness API failed", "Windows không đổi được độ sáng"),
+        ("Brightness method", "Không gọi được chức năng độ sáng của Windows"),
+        ("Invalid brightness value", "Giá trị độ sáng không hợp lệ"),
+        ("Invalid volume value", "Giá trị âm lượng không hợp lệ"),
+        ("HDR is unavailable for this display", "Màn hình này không hỗ trợ HDR"),
+        ("Windows rejected HDR change", "Windows từ chối đổi HDR"),
+        ("Display is no longer connected", "Màn hình đã bị ngắt kết nối"),
+        ("Display layout is changing; try again", "Bố cục màn hình đang thay đổi, thử lại sau"),
+        ("Display topology is changing; try again", "Bố cục màn hình đang thay đổi, thử lại sau"),
+        ("Keep the primary display enabled", "Phải giữ màn hình chính đang bật"),
+        ("Windows rejected display change", "Windows từ chối đổi màn hình"),
+        ("Windows could not", "Windows không thực hiện được thao tác với màn hình"),
+        ("Windows did not activate the requested monitor", "Windows không bật được màn hình đã chọn"),
+        ("Monitor", "Màn hình không chấp nhận thao tác này"),
+        ("DDC/CI", "Màn hình không hỗ trợ DDC/CI"),
+        ("This device or feature is unavailable", "Thiết bị hoặc tính năng này không khả dụng"),
+    ];
+    if crate::locale::tr("en", "vi") == "en" {
+        return error.to_string();
+    }
+    for (en, vi) in VI {
+        if error.starts_with(en) {
+            // Keep any error code, e.g. "(0x80070005)".
+            let code = error.rfind('(').map(|i| &error[i..]).filter(|c| c.contains("0x"));
+            return match code {
+                Some(code) => format!("{vi} {code}"),
+                None => (*vi).to_string(),
+            };
+        }
+    }
+    error.to_string()
+}
+/// Brings the app playing the shown session to the front: a window whose
+/// title contains the track (a YouTube tab is titled "<video> - YouTube"),
+/// else a packaged app through its AUMID.
+unsafe fn open_media_app(session: &media::MediaSession) {
+    struct Find {
+        title: Vec<u16>,
+        own: u32,
+        found: HWND,
+    }
+    unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let f = &mut *(lp as *mut Find);
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == f.own {
+            return 1;
+        }
+        let mut buf = [0u16; 512];
+        let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
+        if n >= f.title.len() && buf[..n].windows(f.title.len()).any(|w| w == f.title.as_slice()) {
+            f.found = hwnd;
+            return 0;
+        }
+        1
+    }
+    let title = session.title.trim();
+    if title.chars().count() >= 3 {
+        let mut f = Find {
+            title: title.encode_utf16().collect(),
+            own: windows_sys::Win32::System::Threading::GetCurrentProcessId(),
+            found: null_mut(),
+        };
+        EnumWindows(Some(each), &mut f as *mut Find as LPARAM);
+        if !f.found.is_null() {
+            if IsIconic(f.found) != 0 {
+                ShowWindow(f.found, SW_RESTORE);
+            }
+            SetForegroundWindow(f.found);
+            return;
+        }
+    }
+    let id = session.app_id();
+    if id.contains('!') {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(
+            null_mut(),
+            wide("open").as_ptr(),
+            wide(&format!("shell:AppsFolder\\{id}")).as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        );
+    }
 }
 impl State {
     unsafe fn size(&self) -> [f32; 2] {
@@ -687,7 +816,34 @@ impl State {
         let Some(latest) = self.media.as_ref().and_then(|m| m.rx.try_iter().last()) else {
             return;
         };
+        self.receive_media(latest);
+    }
+    /// A worker update: applied at once, except that losing the shown
+    /// session waits out [`MEDIA_GRACE`] (see [`Self::end_media_grace`]).
+    unsafe fn receive_media(&mut self, latest: media::Snapshot) {
+        if latest.current().is_none() && self.media_now.current().is_some() {
+            // Wait before collapsing; a real end of playback stays empty.
+            if self.media_grace.replace(latest).is_none() {
+                SetTimer(self.hwnd, MEDIA_GRACE, MEDIA_GRACE_MS, None);
+            }
+            if let Some(shown) = self.media_now.sessions.get_mut(self.media_now.active) {
+                if shown.playing {
+                    shown.set_playing(false);
+                    InvalidateRect(self.hwnd, null(), 0);
+                }
+            }
+            return;
+        }
+        if self.media_grace.take().is_some() {
+            KillTimer(self.hwnd, MEDIA_GRACE);
+        }
         self.apply_media(latest);
+    }
+    unsafe fn end_media_grace(&mut self) {
+        KillTimer(self.hwnd, MEDIA_GRACE);
+        if let Some(empty) = self.media_grace.take() {
+            self.apply_media(empty);
+        }
     }
     unsafe fn apply_media(&mut self, latest: media::Snapshot) {
         let was_playing = self.media_now.current().is_some();
@@ -1228,11 +1384,7 @@ impl State {
                 add(
                     kind,
                     String::new(),
-                    if kind == Kind::Display {
-                        "Displays".into()
-                    } else {
-                        kind.name().into()
-                    },
+                    Config::localized_label(kind, String::new()),
                 );
             }
         }
@@ -1244,17 +1396,17 @@ impl State {
         self.candidates = if let Some(index) = index {
             let c = &self.config.controls[index];
             let kind = c.kind;
-            (if kind.is_input() {
+            let list = if kind.is_input() {
                 &self.snapshot.inputs
             } else {
                 &self.snapshot.outputs
-            })
-            .iter()
+            };
+            list.iter()
             .map(|d| Control {
                 id: c.id.clone(),
                 kind,
                 target: d.id.clone(),
-                label: clean_device_name(&d.name),
+                label: device_label(&d.name, list),
             })
             .collect()
         } else {
@@ -1298,12 +1450,54 @@ impl State {
             Action::Scroll(_) => {}
             Action::Media(_, hit) => {
                 if !self.editing {
-                    if let Some(media) = &self.media {
-                        match hit {
-                            media_card::MediaHit::Previous => media.previous(),
-                            media_card::MediaHit::Toggle => media.toggle(),
-                            media_card::MediaHit::Next => media.next(),
-                            media_card::MediaHit::Switch => media.switch(),
+                    let active = self.media_now.active;
+                    let media = self.media.as_ref();
+                    match hit {
+                        media_card::MediaHit::Previous => {
+                            if let Some(m) = media {
+                                m.previous();
+                            }
+                        }
+                        media_card::MediaHit::Next => {
+                            if let Some(m) = media {
+                                m.next();
+                            }
+                        }
+                        media_card::MediaHit::Switch => {
+                            if let Some(m) = media {
+                                m.switch();
+                            }
+                        }
+                        media_card::MediaHit::Toggle => {
+                            if let Some(m) = media {
+                                m.toggle();
+                            }
+                            // Flip now; the session event confirms it.
+                            if let Some(s) = self.media_now.sessions.get_mut(active) {
+                                if s.can_toggle {
+                                    let playing = !s.playing;
+                                    s.set_playing(playing);
+                                }
+                            }
+                        }
+                        media_card::MediaHit::Seek => {
+                            let bar = self.hits.iter().find_map(|(a, r)| match a {
+                                Action::Media(_, media_card::MediaHit::Seek) => Some(*r),
+                                _ => None,
+                            });
+                            if let (Some(bar), Some(s)) = (bar, self.media_now.sessions.get_mut(active)) {
+                                let t = ((self.click[0] - bar[0]) / (bar[2] - bar[0]).max(1.)).clamp(0., 1.);
+                                let seconds = t as f64 * s.duration;
+                                s.set_position(seconds);
+                                if let Some(m) = &self.media {
+                                    m.seek(seconds);
+                                }
+                            }
+                        }
+                        media_card::MediaHit::Open => {
+                            if let Some(s) = self.media_now.current() {
+                                open_media_app(s);
+                            }
                         }
                     }
                 }
@@ -1794,7 +1988,7 @@ impl State {
                 &self.snapshot.outputs
             };
             list.iter()
-                .map(|d| (d.id.clone(), clean_device_name(&d.name), d.selected, true))
+                .map(|d| (d.id.clone(), device_label(&d.name, list), d.selected, true))
                 .collect()
         }
     }
@@ -1803,7 +1997,7 @@ impl State {
         match c.kind {
             Kind::Media => match s_media(&self.media_now) {
                 Some((playing, title)) => (playing, title, true),
-                None => (false, "Nothing playing".into(), true),
+                None => (false, crate::locale::tr("Nothing playing", "Không có gì đang phát").into(), true),
             },
             Kind::Source => (false, "DDC/CI input selection".into(), true),
             Kind::Volume | Kind::MicVolume | Kind::Brightness => {
@@ -1831,7 +2025,7 @@ impl State {
                 });
                 (
                     d.is_some_and(|d| d.selected),
-                    d.map(|d| clean_device_name(&d.name))
+                    d.map(|d| device_label(&d.name, list))
                         .unwrap_or_else(|| "Choose device".into()),
                     !list.is_empty(),
                 )
@@ -3447,7 +3641,7 @@ impl State {
                     cv.text("←", back, 13., true, ink, 1);
                     self.hits.push((Action::Back, back));
                     cv.text(
-                        if c.kind == Kind::Volume { "Audio output" } else { &c.label },
+                        if c.kind == Kind::Volume { crate::locale::tr("Audio output", "Đầu ra âm thanh") } else { &c.label },
                         [54., 58., w - 18., 84.],
                         12.,
                         true,
@@ -3891,6 +4085,12 @@ impl State {
                 1,
             );
         }
+        if self.error.is_empty() {
+            self.error_shown = None;
+        } else if self.error_shown.as_ref().is_none_or(|(e, _)| *e != self.error) {
+            self.error_shown = Some((self.error.clone(), Instant::now()));
+            SetTimer(self.hwnd, ERROR_TIMER, ERROR_VISIBLE.as_millis() as u32, None);
+        }
         if !self.error.is_empty() {
             c.round(
                 [18., h - 42., w - 18., h - 12.],
@@ -3901,7 +4101,7 @@ impl State {
                 false,
             );
             c.text(
-                &self.error,
+                &localize_error(&self.error),
                 [26., h - 40., w - 26., h - 14.],
                 12.,
                 false,
@@ -4532,7 +4732,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     s.command(c, value);
                 }
             } else if let Some(a) = action {
-                if s.hit(point(lp)) == Some(a) {
+                let p = point(lp);
+                if s.hit(p) == Some(a) {
+                    s.click = [p.x as f32 / s.dpi, p.y as f32 / s.dpi];
                     s.activate(a);
                 }
             }
@@ -4641,6 +4843,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_TIMER if wp == 99 => {
             KillTimer(hwnd, 99);
             s.save();
+            0
+        }
+        WM_TIMER if wp == MEDIA_GRACE => {
+            s.end_media_grace();
+            0
+        }
+        WM_TIMER if wp == ERROR_TIMER => {
+            KillTimer(hwnd, ERROR_TIMER);
+            if s.error_shown.as_ref().is_some_and(|(_, at)| at.elapsed() + Duration::from_millis(50) >= ERROR_VISIBLE) {
+                s.error.clear();
+                s.error_shown = None;
+                InvalidateRect(hwnd, null(), 0);
+            }
             0
         }
         WM_TIMER if wp == MEDIA_TICK => {
@@ -4758,7 +4973,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             // Audio arrives through Core Audio callbacks and displays through
             // WM_DISPLAYCHANGE, so this slow tick no longer re-reads devices; it
             // only keeps the wallpaper sample and desktop pinning current.
-            if visible && poll_due && s.slider.is_none() && s.glass.borrow_mut().refresh() {
+            if visible && poll_due && s.slider.is_none() && s.glass.borrow_mut().refresh_async(hwnd, WALLPAPER_READY) {
                 s.key.clear();
                 InvalidateRect(hwnd, null(), 0);
             }
@@ -4826,7 +5041,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_SETTINGCHANGE | WM_DISPLAYCHANGE => {
-            s.glass.borrow_mut().refresh();
+            // Decode the new wallpaper off the UI thread (WALLPAPER_READY finishes it).
+            s.glass.borrow_mut().refresh_async(hwnd, WALLPAPER_READY);
             s.key.clear();
             s.read();
             InvalidateRect(hwnd, null(), 0);
@@ -5412,14 +5628,14 @@ mod tests {
                 assert!(s.hits.iter().any(|(a, _)| *a == Action::Device(1, 1)));
                 assert!(s.hits.iter().any(|(a, _)| *a == Action::Control(2)));
 
-                assert_eq!(
-                    clean_device_name("Speakers (Realtek(R) Audio)"),
-                    "Realtek(R) Audio"
-                );
-                assert_eq!(
-                    clean_device_name("Microphone (4- Thronmax MDrill One Pro)"),
-                    "4- Thronmax MDrill One Pro"
-                );
+                let dev = |name: &str| backend::Device { id: name.into(), name: name.into(), selected: false };
+                let laptop = [dev("Speakers (Realtek(R) Audio)"), dev("Headphones (Realtek(R) Audio)"), dev("LG TV (Intel(R) Display Audio)")];
+                assert_eq!(device_label(&laptop[0].name, &laptop), "Speakers");
+                assert_eq!(device_label(&laptop[1].name, &laptop), "Headphones");
+                assert_eq!(device_label(&laptop[2].name, &laptop), "LG TV");
+                let twins = [dev("Speakers (Realtek(R) Audio)"), dev("Speakers (USB Audio)")];
+                assert_eq!(device_label(&twins[1].name, &twins), "Speakers · USB Audio", "same endpoint: adapter added");
+                assert_eq!(device_label("Beoplay Portal", &twins), "Beoplay Portal");
                 assert!(!s.catalog().iter().any(|c| c.kind == Kind::Source));
 
                 s.snapshot.displays = vec![
@@ -5596,6 +5812,89 @@ mod tests {
                 assert!(!s.media_animating);
             }
         }
+    }
+    #[test]
+    fn now_playing_survives_brief_gaps_reacts_instantly_and_seeks() {
+        let _lock = crate::native_ui_test_lock();
+        let _runtime = render::Runtime::start().unwrap();
+        let root = std::env::temp_dir().join(format!("lumen-controls-review-{}", std::process::id()));
+        unsafe {
+            let shared = Rc::new(RefCell::new(Glass::new(13., 1.)));
+            crate::fusion::init(shared.clone());
+            let host = Host::create(&root, shared.clone(), true, true).unwrap();
+            let mut s = host.state.borrow_mut();
+            s.dpi = 1.;
+            SetWindowPos(s.hwnd, null_mut(), 0, 0, 370, 340, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            s.config.controls = Config::default().controls;
+            s.snapshot.volume = Some(44.);
+            s.apply_media(media::Snapshot { sessions: vec![media::MediaSession::sample("Chrome", "Video", true)], active: 0 });
+            s.paint();
+
+            // A YouTube gap (empty update) keeps the card, paused, until the grace ends.
+            s.receive_media(media::Snapshot::default());
+            assert!(s.media_now.current().is_some(), "card kept during the gap");
+            assert!(!s.media_now.current().unwrap().playing, "shown as paused");
+            // The video resumes within the grace period: no collapse at all.
+            s.receive_media(media::Snapshot { sessions: vec![media::MediaSession::sample("Chrome", "Next video", true)], active: 0 });
+            assert!(s.media_grace.is_none());
+            assert_eq!(s.media_now.current().unwrap().title, "Next video");
+            // Playback really ended: collapses once the grace period is over.
+            s.receive_media(media::Snapshot::default());
+            assert!(s.media_now.current().is_some());
+            s.end_media_grace();
+            assert!(s.media_now.current().is_none(), "collapses after the grace period");
+
+            // Play/pause flips at once.
+            s.apply_media(media::Snapshot { sessions: vec![media::MediaSession::sample("Chrome", "Video", true)], active: 0 });
+            s.paint();
+            s.activate(Action::Media(2, media_card::MediaHit::Toggle));
+            assert!(!s.media_now.current().unwrap().playing, "optimistic pause");
+            s.activate(Action::Media(2, media_card::MediaHit::Toggle));
+            assert!(s.media_now.current().unwrap().playing, "optimistic play");
+
+            // Seeking: clicking 75 % along the bar jumps there.
+            s.paint();
+            let bar = s
+                .hits
+                .iter()
+                .find_map(|(a, r)| matches!(a, Action::Media(_, media_card::MediaHit::Seek)).then_some(*r))
+                .expect("seek bar is a target");
+            s.click = [bar[0] + (bar[2] - bar[0]) * 0.75, (bar[1] + bar[3]) / 2.];
+            s.activate(Action::Media(2, media_card::MediaHit::Seek));
+            let pos = s.media_now.current().unwrap().position();
+            assert!((pos - 150.).abs() < 1., "seeked to 75 % of 200 s, got {pos}");
+            assert!(s.hits.iter().any(|(a, _)| matches!(a, Action::Media(_, media_card::MediaHit::Open))), "artwork opens the app");
+            // The seek bar never overlaps the transport buttons.
+            for (a, r) in &s.hits {
+                if matches!(a, Action::Media(_, media_card::MediaHit::Toggle | media_card::MediaHit::Previous | media_card::MediaHit::Next)) {
+                    assert!(r[3] <= bar[1] + 0.01, "{a:?} {r:?} vs bar {bar:?}");
+                }
+            }
+
+            // Errors: shown, then hidden by the timer; known ones translate.
+            s.error = "Brightness control is unavailable".into();
+            s.paint();
+            assert!(s.error_shown.is_some());
+            s.error_shown.as_mut().unwrap().1 -= ERROR_VISIBLE;
+            drop(s);
+            SendMessageW(host.hwnd(), WM_TIMER, ERROR_TIMER, 0);
+            let s = host.state.borrow();
+            assert!(s.error.is_empty(), "banner hides itself");
+            assert_eq!(
+                localize_error("Windows audio API failed (0x80070005)"),
+                crate::locale::tr("Windows audio API failed (0x80070005)", "Windows không đổi được âm thanh (0x80070005)")
+            );
+        }
+    }
+    #[test]
+    fn default_card_titles_follow_the_language_but_custom_names_stay() {
+        let vi = |k: Kind| Config::localized_label(k, k.name_vi().into());
+        let en = |k: Kind| Config::localized_label(k, k.name().into());
+        for k in [Kind::Volume, Kind::Brightness, Kind::Media] {
+            assert_eq!(en(k), k.display_name());
+            assert_eq!(vi(k), k.display_name());
+        }
+        assert_eq!(Config::localized_label(Kind::Volume, "Loa phòng khách".into()), "Loa phòng khách");
     }
     #[test]
     fn cards_glide_to_a_new_layout_but_snap_on_resize() {

@@ -11,6 +11,18 @@ pub(super) enum MediaHit {
     Toggle,
     Next,
     Switch,
+    /// The progress bar (click to jump).
+    Seek,
+    /// The artwork (brings the playing app or tab to the front).
+    Open,
+}
+fn clock(seconds: f64) -> String {
+    let s = seconds.max(0.) as u64;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
 }
 
 /// Colours of the hosting card.
@@ -210,6 +222,7 @@ pub(super) fn draw(
         draw_thumb(cv, images, old, thumb, look, dpi, alpha);
     }
     draw_thumb(cv, images, session, thumb, look, dpi, fade_in);
+    hits.push((MediaHit::Open, thumb));
 
     let several = snapshot.sessions.len() > 1 && !strip;
     let mut text_right = r[2] - pad;
@@ -287,10 +300,21 @@ pub(super) fn draw(
     // Progress, when the app reports a timeline.
     if has_timeline {
         let bar = [r[0] + pad, r[3] - 10., r[2] - pad, r[3] - 6.];
-        cv.round(bar, 2., look.ink, 40, false, false);
+        let seeking = state.0 == Some(MediaHit::Seek) && session.can_seek;
+        let bar_draw = if seeking { [bar[0], bar[1] - 1., bar[2], bar[3] + 1.] } else { bar };
+        cv.round(bar_draw, 3., look.ink, if seeking { 60 } else { 40 }, false, false);
         let done = (session.position() / session.duration).clamp(0., 1.) as f32;
         if done > 0. {
-            cv.round([bar[0], bar[1], bar[0] + (bar[2] - bar[0]) * done, bar[3]], 2., look.accent, 230, false, false);
+            cv.round([bar_draw[0], bar_draw[1], bar_draw[0] + (bar_draw[2] - bar_draw[0]) * done, bar_draw[3]], 3., look.accent, 230, false, false);
+        }
+        // Elapsed / total at the ends, clear of the centred buttons.
+        if w >= 260. {
+            let y = [r[3] - 25., r[3] - 12.];
+            cv.text_alpha(&clock(session.position()), [bar[0], y[0], bar[0] + 48., y[1]], 11., false, look.ink, 0, 190);
+            cv.text_alpha(&clock(session.duration), [bar[2] - 48., y[0], bar[2], y[1]], 11., false, look.ink, 2, 190);
+        }
+        if session.can_seek {
+            hits.push((MediaHit::Seek, [bar[0], r[3] - 12., bar[2], r[3] - 1.]));
         }
     }
     hits

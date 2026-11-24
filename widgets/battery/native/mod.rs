@@ -600,7 +600,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
             s.key.clear();
-            s.glass.borrow_mut().refresh();
+            // Decode the new wallpaper off the UI thread (WALLPAPER_READY finishes it).
+            s.glass.borrow_mut().refresh_async(hwnd, WALLPAPER_READY);
             InvalidateRect(hwnd, null(), 0);
             0
         }

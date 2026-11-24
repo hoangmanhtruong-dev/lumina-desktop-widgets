@@ -1179,7 +1179,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let next = Date::today();
             let changed = next != s.today;
             s.today = next;
-            let wallpaper = s.glass.borrow_mut().refresh();
+            let wallpaper = s.glass.borrow_mut().refresh_async(hwnd, WALLPAPER_READY);
             if changed || wallpaper {
                 s.key.clear();
                 InvalidateRect(hwnd, null(), 0);
@@ -1300,7 +1300,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
-            s.glass.borrow_mut().refresh();
+            // Decode the new wallpaper off the UI thread (WALLPAPER_READY finishes it).
+            s.glass.borrow_mut().refresh_async(hwnd, WALLPAPER_READY);
             s.key.clear();
             InvalidateRect(hwnd, null(), 0);
             0
