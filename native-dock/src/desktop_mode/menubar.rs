@@ -4,9 +4,9 @@
 use super::{
     config::Config,
     icons,
-    popup::{open_glass_menu, PopupItem, POPUP_RESULT_MSG},
+    popup::{open_glass_menu, PopupItem, POPUP_HOVER_OWNER_MSG, POPUP_RESULT_MSG},
     rgb,
-    taskbar::{primary_monitor_rect, TopAppBar},
+    taskbar::{focus_window_safe, primary_monitor_rect, TopAppBar},
     DesktopAction,
 };
 use crate::{
@@ -190,6 +190,9 @@ impl MenuBar {
 
     pub unsafe fn show(&mut self) {
         let mut s = self.state.borrow_mut();
+        if s.visible {
+            return;
+        }
         s.visible = true;
         s.reposition();
         ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -313,17 +316,40 @@ impl State {
     unsafe fn poll_system(&mut self) -> bool {
         let mut changed = false;
 
-        // 1. Active foreground application name (skip our own process windows).
+        // 1. Active foreground application name (skip shell overlays & Desktop wallpaper so
+        //    `self.active_hwnd` always points to a real user window for Minimize/Maximize/Tile!).
         let fg = GetForegroundWindow();
         if !fg.is_null() && fg != self.hwnd {
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(fg, &mut pid);
-            if pid != 0 && pid != std::process::id() {
-                if let Some(name) = process_friendly_name(pid) {
-                    if name != self.active_app || fg != self.active_hwnd {
-                        self.active_app = name;
-                        self.active_hwnd = fg;
-                        changed = true;
+            let mut cls = [0u16; 64];
+            let clen = GetClassNameW(fg, cls.as_mut_ptr(), cls.len() as i32) as usize;
+            let cname = String::from_utf16_lossy(&cls[..clen]);
+            if matches!(cname.as_str(), "Progman" | "WorkerW") {
+                if self.active_app != "Desktop" {
+                    self.active_app = "Desktop".into();
+                    changed = true;
+                }
+            } else if !matches!(
+                cname.as_str(),
+                "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "NotifyIconOverflowWindow"
+                    | "TopLevelWindowForOverflowXamlIsland"
+                    | "LumenDesktopModeGlassPopup"
+                    | "LumenDesktopModeGlassDock"
+                    | "LumenDesktopModeIsland"
+                    | "LumenDesktopModeCard"
+                    | "LumenDesktopModeNotifBanner"
+                    | "LumenDesktopModeNotifCenter"
+            ) {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(fg, &mut pid);
+                if pid != 0 && pid != std::process::id() {
+                    if let Some(name) = process_friendly_name(pid) {
+                        if name != self.active_app || fg != self.active_hwnd {
+                            self.active_app = name;
+                            self.active_hwnd = fg;
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -811,58 +837,96 @@ impl State {
         }
     }
 
-    unsafe fn apply_window_cmd(&self, cmd: u32) {
-        let target = self.active_hwnd;
+    unsafe fn apply_window_cmd(&mut self, cmd: u32) {
+        let mut target = self.active_hwnd;
+        if target.is_null() || IsWindow(target) == 0 || is_shell_desktop_hwnd(target) {
+            target = find_topmost_user_window();
+            self.active_hwnd = target;
+        }
         if target.is_null() || IsWindow(target) == 0 {
             return;
         }
         let (mon, dpi) = primary_monitor_rect();
-        let top_y = mon.top + (BAR_HEIGHT_DIP * dpi).round() as i32;
-        let w = mon.right - mon.left;
-        let h = (mon.bottom - top_y).max(200);
+        let mut work: RECT = zeroed();
+        let has_work = SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as _, 0) != 0
+            && work.right > work.left
+            && work.bottom > work.top;
+        let left_x = if has_work { work.left } else { mon.left };
+        let top_y = (if has_work { work.top } else { mon.top })
+            .max(mon.top + (BAR_HEIGHT_DIP * dpi).round() as i32);
+        let right_x = if has_work { work.right } else { mon.right };
+        let bot_y = if has_work { work.bottom } else { mon.bottom };
+        let w = (right_x - left_x).max(320);
+        let h = (bot_y - top_y).max(200);
+
         match cmd {
             1 => {
-                PostMessageW(target, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0);
+                ShowWindowAsync(target, SW_MINIMIZE);
             }
             2 => {
-                let sc = if IsZoomed(target) != 0 {
-                    SC_RESTORE
+                let sw = if IsZoomed(target) != 0 {
+                    SW_RESTORE
                 } else {
-                    SC_MAXIMIZE
+                    SW_MAXIMIZE
                 };
-                PostMessageW(target, WM_SYSCOMMAND, sc as usize, 0);
+                ShowWindowAsync(target, sw);
+                if sw == SW_MAXIMIZE || sw == SW_RESTORE {
+                    focus_window_safe(target);
+                }
             }
             3 => {
                 PostMessageW(target, WM_SYSCOMMAND, SC_CLOSE as usize, 0);
             }
             10 => {
-                ShowWindow(target, SW_RESTORE);
-                SetWindowPos(target, null_mut(), mon.left, top_y, w / 2, h, SWP_NOZORDER);
+                if IsZoomed(target) != 0 || IsIconic(target) != 0 {
+                    ShowWindow(target, SW_RESTORE);
+                }
+                SetWindowPos(target, null_mut(), left_x, top_y, w / 2, h, SWP_NOZORDER);
+                focus_window_safe(target);
             }
             11 => {
-                ShowWindow(target, SW_RESTORE);
+                if IsZoomed(target) != 0 || IsIconic(target) != 0 {
+                    ShowWindow(target, SW_RESTORE);
+                }
                 SetWindowPos(
                     target,
                     null_mut(),
-                    mon.left + w / 2,
+                    left_x + w / 2,
                     top_y,
                     w - w / 2,
                     h,
                     SWP_NOZORDER,
                 );
+                focus_window_safe(target);
             }
             12 => {
-                ShowWindow(target, SW_RESTORE);
+                if IsZoomed(target) != 0 || IsIconic(target) != 0 {
+                    ShowWindow(target, SW_RESTORE);
+                }
                 let mut rc: RECT = zeroed();
                 if GetWindowRect(target, &mut rc) != 0 {
-                    let ww = (rc.right - rc.left).clamp(320, w);
-                    let wh = (rc.bottom - rc.top).clamp(240, h);
-                    let cx = mon.left + (w - ww) / 2;
+                    let ww = (rc.right - rc.left).clamp(420, (w * 4 / 5).max(420));
+                    let wh = (rc.bottom - rc.top).clamp(320, (h * 4 / 5).max(320));
+                    let cx = left_x + (w - ww) / 2;
                     let cy = top_y + (h - wh) / 2;
                     SetWindowPos(target, null_mut(), cx, cy, ww, wh, SWP_NOZORDER);
+                    focus_window_safe(target);
                 }
             }
             _ => {}
+        }
+    }
+
+    fn menu_ctx_for_item(item: HitItem) -> Option<isize> {
+        match item {
+            HitItem::Logo => Some(1),
+            HitItem::AppName => Some(2),
+            HitItem::File => Some(3),
+            HitItem::Edit => Some(4),
+            HitItem::View => Some(5),
+            HitItem::Window => Some(6),
+            HitItem::Help => Some(7),
+            _ => None,
         }
     }
 }
@@ -928,12 +992,34 @@ unsafe extern "system" fn wnd_proc(
             }
             0
         }
-        WM_LBUTTONUP => {
+        WM_LBUTTONDOWN => {
+            // Instant 0ms macOS-style menu open on mouse-down!
             let px = (lparam & 0xffff) as i16 as i32;
             let py = ((lparam >> 16) & 0xffff) as i16 as i32;
             let hit = cell.try_borrow().ok().and_then(|s| s.hit_test(px, py));
             if let Some((item, rect)) = hit {
                 if let Ok(mut s) = cell.try_borrow_mut() {
+                    s.handle_click(item, rect);
+                }
+            }
+            0
+        }
+        m if m == POPUP_HOVER_OWNER_MSG => {
+            // Glide across Logo / App / File / Edit / View / Window / Help to auto-switch menus!
+            let cur_ctx = wparam as isize;
+            let sx = (lparam & 0xffff) as i16 as i32;
+            let sy = ((lparam >> 16) & 0xffff) as i16 as i32;
+            let mut pt = POINT { x: sx, y: sy };
+            ScreenToClient(hwnd, &mut pt);
+            let switch = cell.try_borrow().ok().and_then(|s| {
+                let (item, rect) = s.hit_test(pt.x, pt.y)?;
+                let next_ctx = State::menu_ctx_for_item(item)?;
+                (next_ctx != cur_ctx).then_some((item, rect))
+            });
+            if let Some((item, rect)) = switch {
+                if let Ok(mut s) = cell.try_borrow_mut() {
+                    s.hover = Some(item);
+                    InvalidateRect(hwnd, null(), 0);
                     s.handle_click(item, rect);
                 }
             }
@@ -961,17 +1047,88 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
+/// Opens a file, folder, executable, or Windows URI (`ms-settings:`, `shell:...`) on a detached
+/// background thread so `ShellExecuteW` / Explorer DDE NEVER blocks the UI message loop (0ms UI latency!).
 pub(crate) unsafe fn open_uri(target: &str) {
-    let verb = wide("open");
-    let file = wide(target);
-    ShellExecuteW(
-        null_mut(),
-        verb.as_ptr(),
-        file.as_ptr(),
-        null(),
-        null(),
-        SW_SHOWNORMAL,
-    );
+    let owned = target.trim().to_owned();
+    if owned.is_empty() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("lumen-open-uri".into())
+        .spawn(move || {
+            use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::System::Com::{
+                CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+            };
+            unsafe {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                if owned.eq_ignore_ascii_case("explorer.exe") {
+                    let _ = std::process::Command::new("explorer.exe")
+                        .creation_flags(0x0800_0000 /* CREATE_NO_WINDOW */)
+                        .spawn();
+                    return;
+                }
+                if Path::new(&owned).is_dir() {
+                    let _ = std::process::Command::new("explorer.exe")
+                        .arg(&owned)
+                        .creation_flags(0x0800_0000)
+                        .spawn();
+                    return;
+                }
+                let com = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) >= 0;
+                let verb = wide("open");
+                let file = wide(&owned);
+                ShellExecuteW(
+                    null_mut(),
+                    verb.as_ptr(),
+                    file.as_ptr(),
+                    null(),
+                    null(),
+                    SW_SHOWNORMAL,
+                );
+                if com {
+                    CoUninitialize();
+                }
+            }
+        });
+}
+
+unsafe fn is_shell_desktop_hwnd(hwnd: HWND) -> bool {
+    let mut cls = [0u16; 64];
+    let len = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32) as usize;
+    let cname = String::from_utf16_lossy(&cls[..len]);
+    matches!(
+        cname.as_str(),
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    )
+}
+
+unsafe fn find_topmost_user_window() -> HWND {
+    let mut out: HWND = null_mut();
+    extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+                return 1;
+            }
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex & WS_EX_TOOLWINDOW) != 0 && (ex & WS_EX_APPWINDOW) == 0 {
+                return 1;
+            }
+            if GetWindowTextLengthW(hwnd) <= 0 || is_shell_desktop_hwnd(hwnd) {
+                return 1;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == 0 || pid == std::process::id() {
+                return 1;
+            }
+            *(lparam as *mut HWND) = hwnd;
+            0
+        }
+    }
+    EnumWindows(Some(cb), &mut out as *mut HWND as LPARAM);
+    out
 }
 
 unsafe fn copy_text_to_clipboard(text: &str) {

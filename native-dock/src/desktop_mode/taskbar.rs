@@ -422,9 +422,6 @@ impl TaskbarController {
 
     pub unsafe fn set_hidden(&mut self, hide: bool, reserve_bottom: bool) {
         if hide == self.taskbar_hidden {
-            if hide && !reserve_bottom {
-                self.expand_workarea_bottom();
-            }
             return;
         }
         if hide {
@@ -528,6 +525,7 @@ pub struct EdgeAppBar {
     hwnd: HWND,
     edge: u32,
     registered: bool,
+    last_rect: Option<RECT>,
     callback_msg: u32,
 }
 
@@ -547,6 +545,7 @@ impl EdgeAppBar {
             hwnd,
             edge,
             registered: false,
+            last_rect: None,
             callback_msg,
         }
     }
@@ -554,6 +553,18 @@ impl EdgeAppBar {
     pub unsafe fn register(&mut self, rect: RECT) {
         if self.hwnd.is_null() {
             return;
+        }
+        // Skip synchronous SHAppBarMessage(ABM_SETPOS) broadcast (1.5-2.0s stall!) when unchanged!
+        if self.registered {
+            if let Some(prev) = self.last_rect {
+                if prev.left == rect.left
+                    && prev.top == rect.top
+                    && prev.right == rect.right
+                    && prev.bottom == rect.bottom
+                {
+                    return;
+                }
+            }
         }
         let mut abd: APPBARDATA = zeroed();
         abd.cbSize = size_of::<APPBARDATA>() as u32;
@@ -575,10 +586,12 @@ impl EdgeAppBar {
                 abd.rc.top = abd.rc.bottom - h;
             }
             SHAppBarMessage(ABM_SETPOS, &mut abd);
+            self.last_rect = Some(rect);
         }
     }
 
     pub unsafe fn unregister(&mut self) {
+        self.last_rect = None;
         if self.registered && !self.hwnd.is_null() {
             let mut abd: APPBARDATA = zeroed();
             abd.cbSize = size_of::<APPBARDATA>() as u32;

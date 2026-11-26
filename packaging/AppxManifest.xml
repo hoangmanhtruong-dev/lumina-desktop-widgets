@@ -9,7 +9,7 @@
   <Identity
     Name="MTDStudio.LuminaDesktopWidgets"
     Publisher="CN=F6CFEAEE-C755-4C7E-BDC5-FD89DA169656"
-    Version="0.2.2.0"
+    Version="0.2.5.0"
     ProcessorArchitecture="x64" />
 
   <Properties>

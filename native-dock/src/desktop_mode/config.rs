@@ -245,6 +245,13 @@ impl Config {
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
         crate::model::write_config(&Self::path(root), &bytes).map_err(|e| e.to_string())
     }
+
+    /// Serializes on the caller thread (~0.05ms) and queues onto the ordered background writer.
+    pub fn save_async(&self, root: &Path) {
+        if let Ok(bytes) = serde_json::to_vec_pretty(self) {
+            crate::model::write_config_async(Self::path(root), bytes);
+        }
+    }
 }
 
 /// Unified Pro entitlement check for Desktop Mode:

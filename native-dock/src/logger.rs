@@ -136,7 +136,7 @@ pub unsafe fn open_and_copy_log(hwnd: windows_sys::Win32::Foundation::HWND, root
     use windows_sys::Win32::{
         Foundation::*,
         System::{DataExchange::*, Memory::*},
-        UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL},
+        UI::Shell::*,
     };
     let dir = root.join("logs");
     let _ = fs::create_dir_all(&dir);
@@ -182,14 +182,9 @@ pub unsafe fn open_and_copy_log(hwnd: windows_sys::Win32::Foundation::HWND, root
         }
     }
 
-    // 2. Open the logs folder in Explorer with lumen.log selected.
-    let params = crate::model::wide(&format!("/select,\"{display_path}\""));
-    ShellExecuteW(
-        hwnd,
-        crate::model::wide("open").as_ptr(),
-        crate::model::wide("explorer.exe").as_ptr(),
-        params.as_ptr(),
-        std::ptr::null(),
-        SW_SHOWNORMAL,
+    // 2. Open the logs folder in Explorer with lumen.log selected (non-blocking).
+    crate::model::shell_open_async(
+        "explorer.exe",
+        Some(format!("/select,\"{display_path}\"")),
     );
 }

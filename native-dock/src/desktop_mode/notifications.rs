@@ -43,7 +43,9 @@ use windows_sys::Win32::{
         Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION},
     },
     UI::{
-        Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
+        Input::KeyboardAndMouse::{
+            GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+        },
         WindowsAndMessaging::*,
     },
 };
@@ -1378,7 +1380,7 @@ impl CenterWindow {
             actions: Vec::new(),
             frame: None,
         }));
-        let ex = crate::gpu::window_ex_style() | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        let ex = crate::gpu::window_ex_style() | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
         let hwnd = CreateWindowExW(
             ex,
             class.as_ptr(),
@@ -1426,10 +1428,11 @@ impl CenterWindow {
         let top_pad = if s.menu_bar { BAR_HEIGHT_DIP + 8.0 } else { 12.0 };
         let x = mon.right - w - (12.0 * dpi).round() as i32;
         let y = mon.top + (top_pad * dpi).round() as i32;
-        SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, 0);
-        ShowWindow(self.hwnd, SW_SHOW);
-        SetForegroundWindow(self.hwnd);
+        SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+        ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
         InvalidateRect(self.hwnd, null(), 0);
+        UpdateWindow(self.hwnd);
+        SetCapture(self.hwnd);
     }
 
     unsafe fn refresh(&mut self, items: &[NotifItem], access: AccessState) {
@@ -1443,6 +1446,9 @@ impl CenterWindow {
 
     unsafe fn hide(&mut self) {
         self.state.borrow_mut().visible = false;
+        if GetCapture() == self.hwnd {
+            let _ = ReleaseCapture();
+        }
         ShowWindow(self.hwnd, SW_HIDE);
     }
 
@@ -1668,22 +1674,63 @@ unsafe extern "system" fn center_proc(
             }
             0
         }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+            let px = (lparam & 0xffff) as i16 as i32;
+            let py = ((lparam >> 16) & 0xffff) as i16 as i32;
+            let mut r: RECT = zeroed();
+            GetClientRect(hwnd, &mut r);
+            if px < 0 || py < 0 || px > r.right || py > r.bottom {
+                if let Ok(mut s) = cell.try_borrow_mut() {
+                    s.visible = false;
+                }
+                if GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            0
+        }
         WM_LBUTTONUP => {
             let px = (lparam & 0xffff) as i16 as i32;
             let py = ((lparam >> 16) & 0xffff) as i16 as i32;
+            let mut close_now = false;
             if let Ok(mut s) = cell.try_borrow_mut() {
                 if let Some(hit) = s.hit_test(px, py) {
                     match hit {
-                        CenterHit::ClearAll => s.actions.push(CenterAction::ClearAll),
-                        CenterHit::GrantAccess => s.actions.push(CenterAction::GrantAccess),
+                        CenterHit::ClearAll => {
+                            s.items.clear();
+                            s.actions.push(CenterAction::ClearAll);
+                            InvalidateRect(hwnd, null(), 0);
+                        }
+                        CenterHit::GrantAccess => {
+                            s.actions.push(CenterAction::GrantAccess);
+                            s.visible = false;
+                            close_now = true;
+                        }
                         CenterHit::Item(idx) => {
-                            if let Some(it) = s.items.get(idx) {
-                                let id = it.id;
+                            if idx < s.items.len() {
+                                let id = s.items.remove(idx).id;
                                 s.actions.push(CenterAction::Remove(id));
+                                InvalidateRect(hwnd, null(), 0);
                             }
                         }
                     }
                 }
+            }
+            if close_now {
+                if GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            if GetCapture() != hwnd {
+                if let Ok(mut s) = cell.try_borrow_mut() {
+                    s.visible = false;
+                }
+                ShowWindow(hwnd, SW_HIDE);
             }
             0
         }

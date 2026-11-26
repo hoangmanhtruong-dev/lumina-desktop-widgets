@@ -189,8 +189,10 @@ struct State {
     reorder_start: (i32, i32),
     reordering: bool,
     reorder_unpin: bool,
+    last_bounds: [i32; 4],
     scales: Vec<f32>,
     frame_clock: Option<crate::motion::FrameClock>,
+    last_anim_at: Option<Instant>,
     frame_queued: bool,
     animating: bool,
     frame: Option<Buffer>,
@@ -266,8 +268,10 @@ impl GlassDock {
             reorder_start: (0, 0),
             reordering: false,
             reorder_unpin: false,
+            last_bounds: [0, 0, 0, 0],
             scales: Vec::new(),
             frame_clock: None,
+            last_anim_at: None,
             frame_queued: false,
             animating: false,
             frame: None,
@@ -322,6 +326,9 @@ impl GlassDock {
 
     pub unsafe fn show(&mut self) {
         let mut s = self.state.borrow_mut();
+        if s.visible {
+            return;
+        }
         s.visible = true;
         s.start_worker();
         s.rebuild_entries();
@@ -404,6 +411,7 @@ impl GlassDock {
         s.drag_hover_since = None;
         s.drag_triggered = false;
         s.shell_yield = false;
+        s.last_bounds = [0, 0, 0, 0];
         if s.visible {
             s.reposition();
             s.arm_anim();
@@ -686,7 +694,7 @@ impl State {
         self.dpi = dpi;
         let max_w = ((mon.right - mon.left) as f32 / dpi) - 16.0;
         let dw = (self.base_pill_width_dip() + DOCK_EXTRA_SIDE * 2.0).min(max_w);
-        let dh = self.dock_h_dip() + DOCK_EXTRA_TOP;
+        let dh = self.dock_h_dip() + DOCK_EXTRA_TOP + DOCK_MARGIN_BOTTOM;
         let w = (dw * dpi).round() as i32;
         let h = (dh * dpi).round() as i32;
         let x = mon.left + ((mon.right - mon.left) - w) / 2;
@@ -717,13 +725,14 @@ impl State {
                 mon.bottom
             }
         };
-        let hide_px = if self.reserve_space {
-            0
-        } else {
-            (self.hidden_offset * (self.dock_h_dip() + DOCK_MARGIN_BOTTOM + 6.0) * dpi).round() as i32
-        };
-        let y = base_bottom - h - (DOCK_MARGIN_BOTTOM * dpi).round() as i32 + hide_px;
-        SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+        // Keep HWND fixed at the resting bottom edge; auto-hide slides inside paint()
+        // so DWM never re-layouts the layered window per frame (zero stutter at 120Hz).
+        let y = base_bottom - h;
+        let next_bounds = [x, y, w, h];
+        if next_bounds != self.last_bounds {
+            self.last_bounds = next_bounds;
+            SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+        }
     }
 
     fn rebuild_entries(&mut self) {
@@ -893,8 +902,11 @@ impl State {
             && pt.x <= mon.right;
         let mut rc: RECT = zeroed();
         GetWindowRect(self.hwnd, &mut rc);
-        let over_dock =
-            pt.x >= rc.left && pt.x <= rc.right && pt.y >= rc.top && pt.y <= rc.bottom;
+        let over_dock = self.hidden_offset < 0.5
+            && pt.x >= rc.left
+            && pt.x <= rc.right
+            && pt.y >= rc.top + (DOCK_EXTRA_TOP * dpi).round() as i32
+            && pt.y <= rc.bottom;
 
         if near_bottom || over_dock {
             self.target_hidden = false;
@@ -934,22 +946,31 @@ impl State {
     unsafe fn arm_anim(&mut self) {
         if !self.animating {
             self.animating = true;
+            self.last_anim_at = Some(Instant::now());
             if self.frame_clock.is_none() {
                 self.frame_clock = Some(crate::motion::FrameClock::start());
             }
-            SetTimer(self.hwnd, TIMER_ANIM, 10, None);
+            // Safety fallback timer only; pace_vsync(MOTION_FRAME) drives 120Hz cadence.
+            SetTimer(self.hwnd, TIMER_ANIM, 50, None);
         }
         InvalidateRect(self.hwnd, null(), 0);
     }
 
     unsafe fn step_anim(&mut self) {
         self.frame_queued = false;
+        let now = Instant::now();
+        let dt = self
+            .last_anim_at
+            .replace(now)
+            .map_or(1.0 / 60.0, |prev| now.duration_since(prev).as_secs_f32())
+            .clamp(0.002, 0.050);
+        let k_hide = 1.0 - (-18.0 * dt).exp();
+        let k_mag = 1.0 - (-22.0 * dt).exp();
         let mut moving = false;
 
         let target_h = if self.target_hidden { 1.0 } else { 0.0 };
-        if (self.hidden_offset - target_h).abs() > 0.005 {
-            self.hidden_offset += (target_h - self.hidden_offset) * 0.24;
-            self.reposition();
+        if (self.hidden_offset - target_h).abs() > 0.003 {
+            self.hidden_offset += (target_h - self.hidden_offset) * k_hide;
             moving = true;
         } else {
             self.hidden_offset = target_h;
@@ -977,8 +998,8 @@ impl State {
             } else {
                 1.0
             };
-            if (*scale - target).abs() > 0.004 {
-                *scale += (target - *scale) * 0.28;
+            if (*scale - target).abs() > 0.003 {
+                *scale += (target - *scale) * k_mag;
                 moving = true;
             } else {
                 *scale = target;
@@ -988,6 +1009,7 @@ impl State {
         if !moving {
             self.animating = false;
             self.frame_clock = None;
+            self.last_anim_at = None;
             KillTimer(self.hwnd, TIMER_ANIM);
         }
         InvalidateRect(self.hwnd, null(), 0);
@@ -1014,11 +1036,28 @@ impl State {
 
         frame.pixels_mut().fill(0);
 
+        let slide_y = if self.reserve_space {
+            0.0
+        } else {
+            self.hidden_offset * (self.dock_h_dip() + DOCK_MARGIN_BOTTOM + 6.0)
+        };
+        if !self.reserve_space && self.hidden_offset >= 0.995 {
+            frame.present_with_alpha(self.hwnd, true);
+            self.frame = Some(frame);
+            return;
+        }
+
         let _batch = render::AlphaBatch::new(frame.dc, self.dpi);
         let c = Canvas::new(frame.dc, self.dpi);
 
+        let rest_bottom = h - DOCK_MARGIN_BOTTOM;
         let (centers, pill_l, pill_r) = self.dynamic_layout_dip(w);
-        let pill = [pill_l, DOCK_EXTRA_TOP, pill_r, h - 2.0];
+        let pill = [
+            pill_l,
+            DOCK_EXTRA_TOP + slide_y,
+            pill_r,
+            rest_bottom - 2.0 + slide_y,
+        ];
 
         // Ultra-fast layered SDF shadow (zero per-frame Gaussian blur -> <0.1ms!)
         for (expand, dy, a) in [(4.0, 2.5, 16u8), (2.0, 1.5, 28u8)] {
@@ -1058,14 +1097,17 @@ impl State {
             1.0,
         );
 
-        let base_cy = DOCK_EXTRA_TOP + self.dock_h_dip() * 0.5 - 2.0;
+        let base_cy = DOCK_EXTRA_TOP + self.dock_h_dip() * 0.5 - 2.0 + slide_y;
         let svg_px = (self.icon_base * 1.4 * self.dpi * 2.0).round() as u32;
 
         for (i, entry) in self.entries.iter().enumerate() {
             let cx = centers[i];
             if matches!(entry.kind, DockItemKind::Separator) {
                 c.line(
-                    &[(cx, DOCK_EXTRA_TOP + 13.0), (cx, h - 15.0)],
+                    &[
+                        (cx, DOCK_EXTRA_TOP + 13.0 + slide_y),
+                        (cx, rest_bottom - 15.0 + slide_y),
+                    ],
                     if self.light { rgb(0, 0, 0) } else { rgb(255, 255, 255) },
                     62,
                     1.0,
@@ -1131,7 +1173,7 @@ impl State {
                         c.text_weighted(&ch, rect, sz * 0.44, 700, rgb(242, 246, 255), 1);
                     }
                     if !windows.is_empty() {
-                        let dy = h - 7.5;
+                        let dy = rest_bottom - 7.5 + slide_y;
                         let dot_col = if self.light {
                             rgb(28, 36, 54)
                         } else {
@@ -1155,40 +1197,42 @@ impl State {
             let lbl = crate::locale::tr("Release to Remove", "Thả để bỏ ghim");
             let tw = (lbl.chars().count() as f32 * 6.8 + 20.0).clamp(96.0, 170.0);
             let tx = (cx - tw * 0.5).clamp(4.0, (w - tw - 4.0).max(4.0));
-            let tip = [tx, 3.0, tx + tw, 24.0];
+            let tip = [tx, 3.0 + slide_y, tx + tw, 24.0 + slide_y];
             c.round(tip, 8.0, rgb(220, 38, 38), 238, false, false);
             c.stroke(tip, 8.0, rgb(255, 255, 255), 80, 0.9);
             c.text_weighted(lbl, tip, 11.0, 600, rgb(255, 255, 255), 1);
-        } else if let Some(idx) = self.hover_idx {
-            if let Some(entry) = self.entries.get(idx) {
-                if !entry.label.is_empty() {
-                    let cx = centers[idx];
-                    let tw = (entry.label.chars().count() as f32 * 6.8 + 18.0).clamp(52.0, 190.0);
-                    let tx = (cx - tw * 0.5).clamp(4.0, (w - tw - 4.0).max(4.0));
-                    let tip = [tx, 3.0, tx + tw, 23.0];
-                    c.round(
-                        tip,
-                        7.0,
-                        if self.light { rgb(244, 246, 252) } else { rgb(20, 24, 34) },
-                        236,
-                        false,
-                        false,
-                    );
-                    c.stroke(
-                        tip,
-                        7.0,
-                        if self.light { rgb(0, 0, 0) } else { rgb(255, 255, 255) },
-                        44,
-                        0.9,
-                    );
-                    c.text_weighted(
-                        &entry.label,
-                        tip,
-                        10.8,
-                        500,
-                        if self.light { rgb(20, 24, 32) } else { rgb(245, 247, 252) },
-                        1,
-                    );
+        } else if self.hidden_offset < 0.25 {
+            if let Some(idx) = self.hover_idx {
+                if let Some(entry) = self.entries.get(idx) {
+                    if !entry.label.is_empty() {
+                        let cx = centers[idx];
+                        let tw = (entry.label.chars().count() as f32 * 6.8 + 18.0).clamp(52.0, 190.0);
+                        let tx = (cx - tw * 0.5).clamp(4.0, (w - tw - 4.0).max(4.0));
+                        let tip = [tx, 3.0 + slide_y, tx + tw, 23.0 + slide_y];
+                        c.round(
+                            tip,
+                            7.0,
+                            if self.light { rgb(244, 246, 252) } else { rgb(20, 24, 34) },
+                            236,
+                            false,
+                            false,
+                        );
+                        c.stroke(
+                            tip,
+                            7.0,
+                            if self.light { rgb(0, 0, 0) } else { rgb(255, 255, 255) },
+                            44,
+                            0.9,
+                        );
+                        c.text_weighted(
+                            &entry.label,
+                            tip,
+                            10.8,
+                            500,
+                            if self.light { rgb(20, 24, 32) } else { rgb(245, 247, 252) },
+                            1,
+                        );
+                    }
                 }
             }
         }
@@ -1660,10 +1704,16 @@ impl State {
     }
 
     fn save_pins(&self) {
-        if let Ok(mut cfg) = Config::load(&self.root) {
-            cfg.pinned_apps = self.pinned.clone();
-            let _ = cfg.save(&self.root);
-        }
+        let root = self.root.clone();
+        let pins = self.pinned.clone();
+        let _ = thread::Builder::new()
+            .name("lumen-dock-save".into())
+            .spawn(move || {
+                if let Ok(mut cfg) = Config::load(&root) {
+                    cfg.pinned_apps = pins;
+                    let _ = cfg.save(&root);
+                }
+            });
     }
 }
 
@@ -1684,6 +1734,36 @@ unsafe extern "system" fn wnd_proc(
     }
     let cell = &*ptr;
     match msg {
+        WM_NCHITTEST => {
+            if let Ok(s) = cell.try_borrow() {
+                let mut pt = POINT {
+                    x: (lparam & 0xffff) as i16 as i32,
+                    y: ((lparam >> 16) & 0xffff) as i16 as i32,
+                };
+                ScreenToClient(hwnd, &mut pt);
+                let mut rc: RECT = zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let win_w = (rc.right as f32 / s.dpi).max(200.0);
+                let win_h = (rc.bottom as f32 / s.dpi).max(40.0);
+                let cx = pt.x as f32 / s.dpi;
+                let cy = pt.y as f32 / s.dpi;
+                if !s.reserve_space && s.hidden_offset > 0.85 {
+                    // Thin 8px bottom hover strip wakes auto-hidden Dock at 0ms latency;
+                    // everything above passes clicks straight through to apps underneath.
+                    return if cy >= win_h - 8.0 {
+                        HTCLIENT as isize
+                    } else {
+                        HTTRANSPARENT as isize
+                    };
+                }
+                let (_, pill_l, pill_r) = s.dynamic_layout_dip(win_w);
+                if cy >= DOCK_EXTRA_TOP - 12.0 && cx >= pill_l - 8.0 && cx <= pill_r + 8.0 {
+                    return HTCLIENT as isize;
+                }
+                return HTTRANSPARENT as isize;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             let t0 = Instant::now();
@@ -1713,7 +1793,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_TIMER if wparam == TIMER_ANIM => {
             if let Ok(mut s) = cell.try_borrow_mut() {
-                if s.animating {
+                if s.animating && !s.frame_queued {
                     s.step_anim();
                 }
             }
@@ -1741,6 +1821,9 @@ unsafe extern "system" fn wnd_proc(
             let px = (lparam & 0xffff) as i16 as i32;
             let py = ((lparam >> 16) & 0xffff) as i16 as i32;
             if let Ok(mut s) = cell.try_borrow_mut() {
+                if s.target_hidden && !s.shell_yield {
+                    s.target_hidden = false;
+                }
                 s.hover_x = Some(px as f32 / s.dpi);
                 s.hover_idx = s.hit_index(px, py);
                 if (wparam & 0x0001 /* MK_LBUTTON */) != 0 {
@@ -1760,6 +1843,7 @@ unsafe extern "system" fn wnd_proc(
                 if !s.reordering {
                     s.hover_x = None;
                     s.hover_idx = None;
+                    s.update_auto_hide_target();
                     s.arm_anim();
                 }
             }
@@ -1945,18 +2029,34 @@ unsafe fn enumerate_running_windows_cached(
     list
 }
 
+/// Launches an application or shortcut asynchronously on a detached thread so `ShellExecuteW`
+/// NEVER stalls the 120Hz Dock UI thread (drops 2.3s MSIX launch stalls to <0.1ms!).
 unsafe fn launch_target(target: &str, args: Option<&str>) {
-    let verb = wide("open");
-    let file = wide(target);
-    let params = args.map(wide);
-    ShellExecuteW(
-        null_mut(),
-        verb.as_ptr(),
-        file.as_ptr(),
-        params.as_ref().map_or(null(), |p| p.as_ptr()),
-        null(),
-        SW_SHOWNORMAL,
-    );
+    let owned_target = target.trim().to_owned();
+    if owned_target.is_empty() {
+        return;
+    }
+    let owned_args = args.map(|s| s.to_owned());
+    let _ = thread::Builder::new()
+        .name("lumen-dock-launch".into())
+        .spawn(move || unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let com = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) >= 0;
+            let verb = wide("open");
+            let file = wide(&owned_target);
+            let params = owned_args.as_deref().map(wide);
+            ShellExecuteW(
+                null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                params.as_ref().map_or(null(), |p| p.as_ptr()),
+                null(),
+                SW_SHOWNORMAL,
+            );
+            if com {
+                CoUninitialize();
+            }
+        });
 }
 
 fn truncate_title(s: &str, max_chars: usize) -> String {

@@ -210,36 +210,8 @@ pub fn open_store_purchase() -> bool {
     if is_msix_package() {
         return false;
     }
-    unsafe {
-        use windows_sys::Win32::UI::Shell::ShellExecuteW;
-        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-        let uri = crate::model::wide(STORE_PURCHASE_URI);
-        let verb = crate::model::wide("open");
-        let res = ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            uri.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            SW_SHOWNORMAL,
-        );
-        if (res as usize) > 32 {
-            return true;
-        }
-
-        // Fallback to web link
-        let web = crate::model::wide(STORE_WEB_FALLBACK);
-        let res2 = ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            web.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            SW_SHOWNORMAL,
-        );
-        (res2 as usize) > 32
-    }
+    crate::model::shell_open_async(STORE_PURCHASE_URI, None);
+    true
 }
 
 #[cfg(test)]

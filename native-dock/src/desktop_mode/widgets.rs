@@ -179,9 +179,11 @@ impl WidgetCluster {
                     CardKind::System => config.widget_system,
                 };
             let mut s = card.state.borrow_mut();
+            let mut dirty = false;
             if s.light != light {
                 s.light = light;
                 s.bg_key.clear();
+                dirty = true;
             }
             if want {
                 if !s.visible {
@@ -195,8 +197,11 @@ impl WidgetCluster {
                         CardKind::Calendar => 30_000,
                     };
                     SetTimer(card.hwnd, TIMER_TICK, interval, None);
+                    dirty = true;
                 }
-                InvalidateRect(card.hwnd, null(), 0);
+                if dirty {
+                    InvalidateRect(card.hwnd, null(), 0);
+                }
             } else if s.visible {
                 s.visible = false;
                 KillTimer(card.hwnd, TIMER_TICK);

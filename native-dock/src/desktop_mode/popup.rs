@@ -10,6 +10,7 @@ use std::{
     cell::{Cell, RefCell},
     mem::{size_of, zeroed},
     ptr::{null, null_mut},
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -17,7 +18,7 @@ use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         HiDpi::GetDpiForWindow,
-        Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
+        Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture},
         WindowsAndMessaging::*,
     },
 };
@@ -27,7 +28,6 @@ const SEP_H: f32 = 9.0;
 const PAD_Y: f32 = 6.0;
 const PAD_X: f32 = 6.0;
 const RADIUS: f32 = 12.0;
-const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const VK_ESCAPE_KEY: usize = 0x1B;
 
 /// Posted asynchronously to `owner` when a user clicks an item in `open_glass_menu`:
@@ -35,8 +35,30 @@ const VK_ESCAPE_KEY: usize = 0x1B;
 /// - `lparam`: caller-supplied `context as isize`
 pub const POPUP_RESULT_MSG: u32 = WM_APP + 254;
 
+/// Posted to `owner` when the pointer moves over `owner` while a popup is open,
+/// enabling instant macOS-style menu switching across Menu Bar headers:
+/// - `wparam`: current popup `context as usize`
+/// - `lparam`: packed screen coords `((sy & 0xffff) << 16) | (sx & 0xffff)`
+pub const POPUP_HOVER_OWNER_MSG: u32 = WM_APP + 258;
+
 thread_local! {
-    static ACTIVE_POPUP: Cell<HWND> = const { Cell::new(null_mut()) };
+    static ACTIVE_POPUP: Cell<(HWND, isize)> = const { Cell::new((null_mut(), 0)) };
+}
+
+/// Closes any currently open glass popup and returns its `context` if one was active.
+pub unsafe fn close_active_popup() -> Option<isize> {
+    ACTIVE_POPUP.with(|cell| {
+        let (prev, ctx) = cell.replace((null_mut(), 0));
+        if !prev.is_null() && IsWindow(prev) != 0 {
+            if GetCapture() == prev {
+                let _ = ReleaseCapture();
+            }
+            DestroyWindow(prev);
+            Some(ctx)
+        } else {
+            None
+        }
+    })
 }
 
 #[derive(Clone)]
@@ -67,6 +89,7 @@ struct PopupState {
     hwnd: HWND,
     owner: HWND,
     context: isize,
+    opened_at: Instant,
     dpi: f32,
     light: bool,
     items: Vec<PopupItem>,
@@ -87,12 +110,7 @@ pub unsafe fn open_glass_menu(
     items: Vec<PopupItem>,
 ) {
     // Dismiss any previously open glass popup first.
-    ACTIVE_POPUP.with(|cell| {
-        let prev = cell.replace(null_mut());
-        if !prev.is_null() && IsWindow(prev) != 0 {
-            DestroyWindow(prev);
-        }
-    });
+    let _ = close_active_popup();
     if items.is_empty() {
         return;
     }
@@ -152,6 +170,7 @@ pub unsafe fn open_glass_menu(
         hwnd: null_mut(),
         owner,
         context,
+        opened_at: Instant::now(),
         dpi,
         light,
         items,
@@ -160,7 +179,9 @@ pub unsafe fn open_glass_menu(
         frame: None,
     })));
 
-    let ex = crate::gpu::window_ex_style() | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+    // WS_EX_NOACTIVATE keeps the user's target window active while SetCapture(hwnd)
+    // guarantees 100% reliable click-outside dismissal and macOS hover-to-switch!
+    let ex = crate::gpu::window_ex_style() | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
     let hwnd = CreateWindowExW(
         ex,
         class.as_ptr(),
@@ -180,10 +201,11 @@ pub unsafe fn open_glass_menu(
         return;
     }
     (*state_ptr).borrow_mut().hwnd = hwnd;
-    ACTIVE_POPUP.with(|cell| cell.set(hwnd));
-    ShowWindow(hwnd, SW_SHOW);
-    SetForegroundWindow(hwnd);
+    ACTIVE_POPUP.with(|cell| cell.set((hwnd, context)));
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     InvalidateRect(hwnd, null(), 0);
+    UpdateWindow(hwnd);
+    SetCapture(hwnd);
 }
 
 impl PopupState {
@@ -312,25 +334,63 @@ unsafe extern "system" fn popup_proc(
         WM_MOUSEMOVE => {
             let px = (lparam & 0xffff) as i16 as i32;
             let py = ((lparam >> 16) & 0xffff) as i16 as i32;
+            let mut r: RECT = zeroed();
+            GetClientRect(hwnd, &mut r);
+            let inside = px >= 0 && py >= 0 && px <= r.right && py <= r.bottom;
+            let mut owner_notify = None;
             if let Ok(mut s) = cell.try_borrow_mut() {
-                let next = s.hit_test(px, py);
+                let next = if inside { s.hit_test(px, py) } else { None };
                 if next != s.hover {
                     s.hover = next;
                     InvalidateRect(hwnd, null(), 0);
                 }
+                if !inside && !s.owner.is_null() {
+                    let mut sp = POINT { x: px, y: py };
+                    ClientToScreen(hwnd, &mut sp);
+                    let mut orc: RECT = zeroed();
+                    if GetWindowRect(s.owner, &mut orc) != 0
+                        && sp.x >= orc.left
+                        && sp.x <= orc.right
+                        && sp.y >= orc.top
+                        && sp.y <= orc.bottom
+                    {
+                        owner_notify = Some((s.owner, s.context, sp.x, sp.y));
+                    }
+                }
             }
-            let mut tme: TRACKMOUSEEVENT = zeroed();
-            tme.cbSize = size_of::<TRACKMOUSEEVENT>() as u32;
-            tme.dwFlags = TME_LEAVE;
-            tme.hwndTrack = hwnd;
-            TrackMouseEvent(&mut tme);
+            if let Some((owner, ctx, sx, sy)) = owner_notify {
+                let lp = (((sy as u32 & 0xffff) << 16) | (sx as u32 & 0xffff)) as isize;
+                PostMessageW(owner, POPUP_HOVER_OWNER_MSG, ctx as usize, lp);
+            }
             0
         }
-        m if m == WM_MOUSELEAVE_MSG => {
-            if let Ok(mut s) = cell.try_borrow_mut() {
-                if s.hover.is_some() {
-                    s.hover = None;
-                    InvalidateRect(hwnd, null(), 0);
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            let px = (lparam & 0xffff) as i16 as i32;
+            let py = ((lparam >> 16) & 0xffff) as i16 as i32;
+            let mut r: RECT = zeroed();
+            GetClientRect(hwnd, &mut r);
+            let inside = px >= 0 && py >= 0 && px <= r.right && py <= r.bottom;
+            if !inside {
+                // If this popup JUST opened via macOS hover-switch (<180ms ago) and the click
+                // is on the owner Menu Bar header, keep it open instead of immediately toggling closed!
+                let ignore = cell.try_borrow().ok().is_some_and(|s| {
+                    if s.opened_at.elapsed() >= Duration::from_millis(180) || s.owner.is_null() {
+                        return false;
+                    }
+                    let mut sp = POINT { x: px, y: py };
+                    ClientToScreen(hwnd, &mut sp);
+                    let mut orc: RECT = zeroed();
+                    GetWindowRect(s.owner, &mut orc) != 0
+                        && sp.x >= orc.left
+                        && sp.x <= orc.right
+                        && sp.y >= orc.top
+                        && sp.y <= orc.bottom
+                });
+                if !ignore {
+                    if GetCapture() == hwnd {
+                        let _ = ReleaseCapture();
+                    }
+                    DestroyWindow(hwnd);
                 }
             }
             0
@@ -342,29 +402,35 @@ unsafe extern "system" fn popup_proc(
                 s.hit_test(px, py)
                     .map(|idx| (s.owner, s.items[idx].id, s.context))
             });
-            DestroyWindow(hwnd);
             if let Some((owner, id, ctx)) = picked {
+                if GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+                DestroyWindow(hwnd);
                 if !owner.is_null() && IsWindow(owner) != 0 {
                     PostMessageW(owner, POPUP_RESULT_MSG, id as usize, ctx);
                 }
             }
             0
         }
-        WM_KEYDOWN if wparam == VK_ESCAPE_KEY => {
-            DestroyWindow(hwnd);
-            0
-        }
-        WM_ACTIVATE => {
-            if (wparam & 0xffff) == WA_INACTIVE as usize {
+        WM_CAPTURECHANGED => {
+            if GetCapture() != hwnd && IsWindow(hwnd) != 0 {
                 DestroyWindow(hwnd);
             }
+            0
+        }
+        WM_KEYDOWN if wparam == VK_ESCAPE_KEY => {
+            if GetCapture() == hwnd {
+                let _ = ReleaseCapture();
+            }
+            DestroyWindow(hwnd);
             0
         }
         WM_NCDESTROY => {
             crate::gpu::remove_surface(hwnd);
             ACTIVE_POPUP.with(|c| {
-                if c.get() == hwnd {
-                    c.set(null_mut());
+                if c.get().0 == hwnd {
+                    c.set((null_mut(), 0));
                 }
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);

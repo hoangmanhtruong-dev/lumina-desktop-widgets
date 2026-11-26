@@ -75,6 +75,7 @@ pub struct Registry {
     definitions: HashMap<&'static str, NativeDefinition>,
     hosts: HashMap<String, Box<dyn WidgetHost>>,
     enabled: HashMap<String, bool>,
+    first_run: bool,
     visibility_error: Option<String>,
     show_messages: HashMap<u32, String>,
 }
@@ -109,19 +110,32 @@ impl Registry {
             }
         }
         manifests.sort_by(|a, b| a.order.cmp(&b.order).then(a.id.cmp(&b.id)));
-        let (enabled, visibility_error) =
+        let (enabled, first_run, visibility_error) =
             match std::fs::read(root.join("config/native-packages.json")) {
                 Ok(bytes) => match serde_json::from_slice(&bytes) {
-                    Ok(map) => (map, None),
+                    Ok(map) => (map, false, None),
                     Err(e) => (
                         HashMap::new(),
+                        false,
                         Some(format!(
                             "Invalid package visibility preferences: {e}; file left untouched."
                         )),
                     ),
                 },
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (HashMap::new(), None),
-                Err(e) => (HashMap::new(), Some(e.to_string())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // Clean first-run preset: only App Dock + Clock + Calendar + System Monitor
+                    // (neatly arranged without overlap; other widgets stay off until enabled).
+                    let mut map = HashMap::new();
+                    for m in &manifests {
+                        let default_on = matches!(
+                            m.id.as_str(),
+                            "launcher" | "clock" | "calendar" | "sysmon"
+                        );
+                        map.insert(m.id.clone(), default_on);
+                    }
+                    (map, true, None)
+                }
+                Err(e) => (HashMap::new(), false, Some(e.to_string())),
             };
         if let Some(error) = &visibility_error {
             crate::logger::warn("widgets", error);
@@ -137,8 +151,18 @@ impl Registry {
             definitions,
             hosts: HashMap::new(),
             enabled,
+            first_run,
             visibility_error,
             show_messages,
+        }
+    }
+    pub fn is_first_run(&self) -> bool {
+        self.first_run
+    }
+    pub fn persist_first_run(&mut self, smoke: bool) {
+        if self.first_run && !smoke {
+            self.first_run = false;
+            let _ = self.save_enabled();
         }
     }
     pub fn manifests(&self) -> &[Manifest] {
@@ -184,22 +208,8 @@ impl Registry {
         if let Some(error) = &self.visibility_error {
             return Err(error.clone());
         }
-        let dir = self.root.join("config");
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let temp = dir.join("native-packages.json.tmp");
-        std::fs::write(&temp, serde_json::to_vec_pretty(&self.enabled).unwrap())
-            .map_err(|e| e.to_string())?;
-        unsafe {
-            use windows_sys::Win32::Storage::FileSystem::*;
-            if MoveFileExW(
-                crate::model::wide(&temp).as_ptr(),
-                crate::model::wide(dir.join("native-packages.json")).as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            ) == 0
-            {
-                return Err(std::io::Error::last_os_error().to_string());
-            }
-        }
+        let bytes = serde_json::to_vec_pretty(&self.enabled).map_err(|e| e.to_string())?;
+        crate::model::write_config_async(self.root.join("config/native-packages.json"), bytes);
         Ok(())
     }
     pub fn ensure(

@@ -399,6 +399,9 @@ impl DynamicIsland {
 
     pub unsafe fn show(&mut self) {
         let mut s = self.state.borrow_mut();
+        if s.visible {
+            return;
+        }
         s.visible = true;
         if s.smtc.is_none() {
             s.smtc = Some(SmtcClient::start(&s.root));
@@ -1620,11 +1623,18 @@ impl State {
     }
 
     fn persist_island_state(&self) {
-        if let Ok(mut cfg) = Config::load(&self.root) {
-            cfg.shelf_files = self.shelf_files.clone();
-            cfg.focus_note = self.focus_note.clone();
-            let _ = cfg.save(&self.root);
-        }
+        let root = self.root.clone();
+        let shelf = self.shelf_files.clone();
+        let note = self.focus_note.clone();
+        let _ = thread::Builder::new()
+            .name("lumen-island-save".into())
+            .spawn(move || {
+                if let Ok(mut cfg) = Config::load(&root) {
+                    cfg.shelf_files = shelf;
+                    cfg.focus_note = note;
+                    let _ = cfg.save(&root);
+                }
+            });
     }
 }
 

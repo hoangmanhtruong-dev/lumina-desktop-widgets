@@ -1253,14 +1253,7 @@ impl State {
                 if let Err(e) = std::fs::create_dir_all(&folder) {
                     self.status = e.to_string();
                 } else {
-                    windows_sys::Win32::UI::Shell::ShellExecuteW(
-                        self.hwnd,
-                        wide("open").as_ptr(),
-                        wide(folder).as_ptr(),
-                        null(),
-                        null(),
-                        SW_SHOWNORMAL,
-                    );
+                    crate::model::shell_open_async(folder.to_string_lossy().into_owned(), None);
                 }
             }
             Action::Card(id) => self.open_editor(Some(id)),

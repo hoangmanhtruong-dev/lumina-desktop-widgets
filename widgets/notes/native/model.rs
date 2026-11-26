@@ -382,18 +382,13 @@ impl Board {
         let dest = folder.join("native-notes.json");
         let tmp = folder.join("native-notes.json.tmp");
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        use std::io::Write;
-        f.write_all(&bytes)
-            .and_then(|_| f.sync_all())
-            .map_err(|e| e.to_string())?;
-        drop(f);
+        fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
         unsafe {
             use windows_sys::Win32::Storage::FileSystem::*;
             if MoveFileExW(
                 wide(&tmp).as_ptr(),
                 wide(&dest).as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                MOVEFILE_REPLACE_EXISTING,
             ) == 0
             {
                 return Err(std::io::Error::last_os_error().to_string());

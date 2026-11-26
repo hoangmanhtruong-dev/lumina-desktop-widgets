@@ -135,7 +135,7 @@ impl Config {
             if MoveFileExW(
                 wide(&tmp).as_ptr(),
                 wide(&file).as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                MOVEFILE_REPLACE_EXISTING,
             ) == 0
             {
                 return Err(std::io::Error::last_os_error().to_string());

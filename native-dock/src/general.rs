@@ -171,26 +171,8 @@ impl Config {
         Ok(c)
     }
     fn save(&self, root: &Path) -> Result<(), String> {
-        let dir = root.join("config");
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let temp = dir.join("native-general.json.tmp");
-        let dest = dir.join("native-general.json");
-        std::fs::write(
-            &temp,
-            serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
-        unsafe {
-            use windows_sys::Win32::Storage::FileSystem::*;
-            if MoveFileExW(
-                wide(temp).as_ptr(),
-                wide(dest).as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            ) == 0
-            {
-                return Err(std::io::Error::last_os_error().to_string());
-            }
-        }
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        crate::model::write_config_async(root.join("config/native-general.json"), bytes);
         Ok(())
     }
 }
@@ -559,18 +541,31 @@ impl Host {
                 0x7c9cff,
             ));
             if crate::license::is_msix_package() {
+                use crate::store_pro::Status;
                 if let Some(price) = self.store_pro.price() {
                     rows.push(Row::accent_button(
                         id::BUY_PRO,
                         format!("{} · {price}", tr("Buy Lumina Pro", "Mua Lumina Pro")),
                         0x7c9cff,
                     ));
-                } else {
-                    rows.push(Row::button(
-                        id::RESTORE_PURCHASE,
-                        tr("Check or restore Lumina Pro", "Kiểm tra hoặc khôi phục Lumina Pro"),
-                    ));
                 }
+                let status = match self.store_pro.status() {
+                    Status::Checking => tr("Checking Microsoft Store…", "Đang kiểm tra Microsoft Store…"),
+                    Status::Purchasing => tr("Waiting for Microsoft Store…", "Đang chờ Microsoft Store…"),
+                    Status::Unavailable => tr(
+                        "Microsoft Store could not confirm the add-on. Try again later.",
+                        "Microsoft Store chưa xác nhận được gói. Hãy thử lại sau.",
+                    ),
+                    Status::NotPurchased => tr("Purchase was not completed.", "Giao dịch chưa hoàn tất."),
+                    Status::Idle => "",
+                };
+                if !status.is_empty() {
+                    rows.push(Row::note(status));
+                }
+                rows.push(Row::button(
+                    id::RESTORE_PURCHASE,
+                    tr("Check or restore Lumina Pro", "Kiểm tra hoặc khôi phục Lumina Pro"),
+                ));
             } else {
                 rows.push(Row::accent_button(
                     id::UPGRADE_PRO,
@@ -592,6 +587,10 @@ impl Host {
             ),
             dm.enabled,
         ));
+        rows.push(Row::note(tr(
+            "Quick tips: Hover the bottom edge to reveal Auto-hide Dock · Drag Dock icons to reorder or drag up to unpin · Press Win or click Restore Taskbar anytime.",
+            "Mẹo nhanh: Đưa chuột xuống mép dưới để gọi Dock tự ẩn · Kéo icon trên Dock để đổi vị trí hoặc kéo lên để bỏ ghim · Nhấn phím Win hoặc nút Khôi phục Taskbar bất kỳ lúc nào.",
+        )));
         rows.push(Row::choices(
             id::DM_THEME,
             tr("Theme", "Giao diện"),
@@ -750,6 +749,10 @@ impl Host {
             id::DM_GRANT_NOTIF_ACCESS,
             tr("Grant Notification Access & Open Windows Settings", "Cấp quyền đọc Thông báo & Mở Cài đặt Windows"),
         ));
+        rows.push(Row::note(tr(
+            "Note: Captures standard Windows notifications (Chrome, Edge, Mail, Teams, System). Apps with custom Electron popups (such as Zalo PC) draw their own corner popups outside Windows Notification Center.",
+            "Lưu ý: Hỗ trợ toàn bộ thông báo chuẩn Windows (Chrome, Edge, Mail, Teams, Hệ thống). Các app tự vẽ popup riêng ngoài Windows (như Zalo PC) sẽ vẫn hiển thị ở góc mặc định của app đó.",
+        )));
         rows.push(Row::button(
             id::DM_RESET_LAYOUT,
             tr("Reset Dock Size & Widget Positions", "Đặt lại cỡ Dock & vị trí 4 Widget"),
@@ -829,7 +832,10 @@ impl Host {
                 "Chế độ Desktop (Menu Bar, Dynamic Island, Dock kính & cụm widget), bố cục cá nhân, tự đổi bố cục theo màn hình và ba mặt đồng hồ: Studio Analog, Neon Flip và Minimal Digital.",
             )));
             if crate::store_pro::owned() {
-                rows.push(Row::note(tr("Owned · Select Pro faces in Clock settings.", "Đã sở hữu · Chọn mẫu Pro trong cài đặt đồng hồ.")));
+                rows.push(Row::note(tr(
+                    "Owned · Desktop Mode, personal layouts, monitor switching and Pro clock faces are unlocked.",
+                    "Đã sở hữu · Đã mở khóa Chế độ Desktop, bố cục cá nhân, tự đổi màn hình và mặt đồng hồ Pro.",
+                )));
             } else if let Some(price) = self.store_pro.price() {
                 rows.push(Row::accent_button(
                     id::BUY_PRO,
@@ -980,6 +986,15 @@ impl Host {
     }
     pub fn set_desktop_mode_config(&mut self, cfg: crate::desktop_mode::config::Config) {
         self.desktop_mode = cfg;
+        self.update_rows();
+    }
+    pub fn set_desktop_mode_and_visibility(
+        &mut self,
+        cfg: crate::desktop_mode::config::Config,
+        visibility: Vec<(String, bool)>,
+    ) {
+        self.desktop_mode = cfg;
+        self.visibility = visibility;
         self.update_rows();
     }
     pub fn monitor_rules(&self) -> Option<&crate::monitor_layouts::Rules> {
@@ -1352,21 +1367,11 @@ impl Host {
                         .unwrap_or("");
                     crate::update::open_download(url);
                 },
-                (doc @ (id::CREDITS | id::PRIVACY), Value::Action) if !self.smoke => unsafe {
+                (doc @ (id::CREDITS | id::PRIVACY), Value::Action) if !self.smoke => {
                     let path = if doc == id::CREDITS { "LICENSES/CREDITS.txt" } else { "docs/PRIVACY.txt" };
                     let file = crate::model::resource_root(&self.root).join(path);
                     if file.is_file() {
-                        let result = windows_sys::Win32::UI::Shell::ShellExecuteW(
-                            std::ptr::null_mut(),
-                            wide("open").as_ptr(),
-                            wide(&file).as_ptr(),
-                            std::ptr::null(),
-                            std::ptr::null(),
-                            windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
-                        );
-                        if result as isize <= 32 {
-                            self.error = "Windows could not open the information file.".into();
-                        }
+                        crate::model::shell_open_async(file.to_string_lossy().into_owned(), None);
                     } else {
                         self.error = format!("Missing information file: {path}");
                     }

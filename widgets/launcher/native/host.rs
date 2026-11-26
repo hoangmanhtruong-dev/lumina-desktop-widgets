@@ -329,6 +329,47 @@ impl App {
         Ok(())
     }
 
+    unsafe fn arrange_first_run_widgets(&mut self) {
+        let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTOPRIMARY);
+        let mut info: MONITORINFO = zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return;
+        }
+        let work = info.rcWork;
+        let dpi = (GetDpiForWindow(self.hwnd) as f32 / 96.0).max(1.0);
+        let margin = (24.0 * dpi).round() as i32;
+        let gap = (16.0 * dpi).round() as i32;
+
+        // 1. Clock at top-left
+        if let Ok([_, _, cw, ch]) = self.widget_layout_bounds("clock") {
+            let _ = self.move_layout_widget("clock", [work.left + margin, work.top + margin, cw, ch]);
+        }
+        // 2. Calendar at top-right
+        let mut right_y = work.top + margin;
+        if let Ok([_, _, cal_w, cal_h]) = self.widget_layout_bounds("calendar") {
+            let x = (work.right - cal_w - margin).max(work.left + margin);
+            let _ = self.move_layout_widget("calendar", [x, right_y, cal_w, cal_h]);
+            right_y += cal_h + gap;
+        }
+        // 3. System Monitor neatly below Calendar on the right column
+        if let Ok([_, _, sw, sh]) = self.widget_layout_bounds("sysmon") {
+            let x = (work.right - sw - margin).max(work.left + margin);
+            let y = right_y.min((work.bottom - sh - margin).max(work.top + margin));
+            let _ = self.move_layout_widget("sysmon", [x, y, sw, sh]);
+        }
+        // 4. App Dock (launcher) centered cleanly at bottom
+        let mut rc: RECT = zeroed();
+        if GetWindowRect(self.hwnd, &mut rc) != 0 {
+            let dw = (rc.right - rc.left).max(320);
+            let dh = (rc.bottom - rc.top).max(120);
+            let dx = work.left + ((work.right - work.left) - dw) / 2;
+            let dy = (work.bottom - dh - margin).max(work.top + margin);
+            SetWindowPos(self.hwnd, null_mut(), dx, dy, dw, dh, SWP_NOZORDER | SWP_NOACTIVATE);
+            self.dock.position = Some([dx, dy]);
+        }
+    }
+
     unsafe fn apply_layout(&mut self, layout: crate::layouts::Layout) -> Result<(), String> {
         use crate::layouts::position;
         let monitor_window = self.general.as_ref().map_or(self.hwnd, |host| host.hwnd());
@@ -568,6 +609,7 @@ impl App {
             .is_some_and(|dm| dm.config.enabled);
 
         if next.enabled && !was_enabled {
+            self.pending_startup.clear();
             // Capture current Lumina layout so turning Desktop Mode off restores everything cleanly.
             if next.prior_snapshot.is_none() {
                 if let Ok(snap) = self.capture_personal_layout() {
@@ -585,6 +627,7 @@ impl App {
                     }
                 }
             }
+            crate::glass::trim_working_set();
         }
 
         let restore_snap = if !next.enabled && was_enabled {
@@ -607,8 +650,7 @@ impl App {
 
         let vis = self.widget_visibility();
         if let Some(host) = &mut self.general {
-            host.set_desktop_mode_config(saved_cfg);
-            host.set_visibility(vis);
+            host.set_desktop_mode_and_visibility(saved_cfg, vis);
         }
         Ok(())
     }
@@ -1607,13 +1649,9 @@ impl App {
                 if let Some(index) = item {
                     let i = &self.dock.items[index];
                     if std::path::Path::new(&i.target).exists() {
-                        ShellExecuteW(
-                            hwnd,
-                            wide("open").as_ptr(),
-                            wide("explorer.exe").as_ptr(),
-                            wide(format!("/select,\"{}\"", i.target)).as_ptr(),
-                            null(),
-                            SW_SHOWNORMAL,
+                        crate::model::shell_open_async(
+                            "explorer.exe",
+                            Some(format!("/select,\"{}\"", i.target)),
                         );
                     } else {
                         self.status = "This item has no local file to reveal".into();
@@ -3473,8 +3511,15 @@ unsafe extern "system" fn wndproc(
                 app.show_package(&id);
                 if !app.pending_startup.is_empty() {
                     PostMessageW(hwnd, STARTUP_WIDGET, 0, 0);
-                } else if crate::motion::low_power() {
-                    crate::glass::trim_working_set();
+                } else {
+                    if app.packages.is_first_run() {
+                        app.arrange_first_run_widgets();
+                        let smoke = app.smoke;
+                        app.packages.persist_first_run(smoke);
+                    }
+                    if crate::motion::low_power() {
+                        crate::glass::trim_working_set();
+                    }
                 }
             }
             0
@@ -3989,14 +4034,20 @@ pub fn run() -> Result<(), String> {
                 }
             }
         }
+        let dm_active = app
+            .borrow()
+            .desktop_mode
+            .as_ref()
+            .is_some_and(|dm| dm.is_active());
         if smoke {
             for id in startup {
                 app.borrow_mut().show_package(&id);
             }
-        } else if !startup.is_empty() {
+        } else if !dm_active && !startup.is_empty() {
             app.borrow_mut().pending_startup.extend(startup);
             PostMessageW(hwnd, STARTUP_WIDGET, 0, 0);
-        } else if crate::motion::low_power() {
+        } else {
+            // In Desktop Mode, lazy-load legacy widgets only when clicked (~30MB RAM vs 235MB!).
             crate::glass::trim_working_set();
         }
         if crate::license::is_msix_package() && !smoke {

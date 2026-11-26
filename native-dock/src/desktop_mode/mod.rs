@@ -213,7 +213,7 @@ impl DesktopModeHost {
         }
         self.config = cfg;
         if !self.smoke {
-            let _ = self.config.save(&self.root);
+            self.config.save_async(&self.root);
         }
         self.sync_windows()
     }
@@ -223,7 +223,7 @@ impl DesktopModeHost {
         self.config.hide_desktop_icons = false;
         self.taskbar.restore();
         if !self.smoke {
-            let _ = self.config.save(&self.root);
+            self.config.save_async(&self.root);
         }
     }
 
@@ -234,7 +234,7 @@ impl DesktopModeHost {
             ThemeMode::Auto => ThemeMode::Dark,
         };
         if !self.smoke {
-            let _ = self.config.save(&self.root);
+            self.config.save_async(&self.root);
         }
         let _ = self.sync_windows();
     }

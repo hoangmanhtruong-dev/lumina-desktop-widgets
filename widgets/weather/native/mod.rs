@@ -540,10 +540,7 @@ impl State {
                     continue;
                 }
                 (13, Value::Action) => {
-                    windows_sys::Win32::UI::Shell::ShellExecuteW(
-                        self.hwnd, wide("open").as_ptr(), wide("ms-settings:privacy-location").as_ptr(),
-                        null(), null(), SW_SHOWNORMAL,
-                    );
+                    crate::model::shell_open_async("ms-settings:privacy-location", None);
                     continue;
                 }
                 (14, Value::Bool(value)) => {
@@ -944,7 +941,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
             s.key.clear();
-            s.glass.borrow_mut().refresh();
+            s.glass.borrow_mut().refresh_async(hwnd, WALLPAPER_READY);
             InvalidateRect(hwnd, null(), 0);
             0
         }

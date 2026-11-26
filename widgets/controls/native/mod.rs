@@ -615,14 +615,7 @@ unsafe fn open_media_app(session: &media::MediaSession) {
     }
     let id = session.app_id();
     if id.contains('!') {
-        windows_sys::Win32::UI::Shell::ShellExecuteW(
-            null_mut(),
-            wide("open").as_ptr(),
-            wide(&format!("shell:AppsFolder\\{id}")).as_ptr(),
-            null(),
-            null(),
-            SW_SHOWNORMAL,
-        );
+        crate::model::shell_open_async(format!("shell:AppsFolder\\{id}"), None);
     }
 }
 impl State {

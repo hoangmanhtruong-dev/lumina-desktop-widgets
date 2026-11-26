@@ -392,16 +392,7 @@ impl State {
                     } else {
                         "ms-media-player:".to_string()
                     };
-                    unsafe {
-                        windows_sys::Win32::UI::Shell::ShellExecuteW(
-                            null_mut(),
-                            wide("open").as_ptr(),
-                            wide(&uri).as_ptr(),
-                            null(),
-                            null(),
-                            windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
-                        );
-                    }
+                    crate::model::shell_open_async(uri, None);
                 } else {
                     self.send(serde_json::json!({"action":"browse"}));
                 }

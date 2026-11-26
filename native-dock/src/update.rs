@@ -14,7 +14,7 @@ use windows_sys::Win32::{
     Foundation::*,
     Networking::WinHttp::*,
     System::Threading::*,
-    UI::{Shell::ShellExecuteW, WindowsAndMessaging::*},
+    UI::WindowsAndMessaging::*,
 };
 const API: &str = "https://api.github.com/repos/nhatnguyends/Lumen/releases/latest";
 pub const RELEASES: &str = "https://github.com/nhatnguyends/Lumen/releases";
@@ -356,7 +356,7 @@ fn json_write(path: &Path, value: &impl Serialize) -> Result<()> {
         if MoveFileExW(
             wide(&temporary).as_ptr(),
             wide(path).as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            MOVEFILE_REPLACE_EXISTING,
         ) == 0
         {
             return Err(std::io::Error::last_os_error().to_string());
@@ -623,14 +623,7 @@ pub unsafe fn open_download(url: &str) {
     } else {
         RELEASES
     };
-    ShellExecuteW(
-        null_mut(),
-        wide("open").as_ptr(),
-        wide(target).as_ptr(),
-        null(),
-        null(),
-        SW_SHOWNORMAL,
-    );
+    crate::model::shell_open_async(target, None);
 }
 /// Executed before renderer/window initialization; helper validates its own location
 /// and waits for exactly the parent Lumen image, never kills unrelated processes.
