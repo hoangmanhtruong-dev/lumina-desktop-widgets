@@ -55,12 +55,14 @@ use windows_sys::Win32::{
     },
 };
 
-const COMPACT_IDLE_W: f32 = 152.0;
-const COMPACT_IDLE_H: f32 = 22.0;
-const COMPACT_ACTIVE_W: f32 = 228.0;
-const COMPACT_ACTIVE_H: f32 = 25.0;
-const EXPANDED_W: f32 = 384.0;
-const EXPANDED_H: f32 = 178.0;
+const CANVAS_W: f32 = 436.0;
+const CANVAS_H: f32 = 196.0;
+const COMPACT_IDLE_W: f32 = 164.0;
+const COMPACT_IDLE_H: f32 = 25.0;
+const COMPACT_ACTIVE_W: f32 = 238.0;
+const COMPACT_ACTIVE_H: f32 = 27.0;
+const EXPANDED_W: f32 = 396.0;
+const EXPANDED_H: f32 = 186.0;
 
 const TIMER_POLL: usize = 1;
 const TIMER_ANIM: usize = 2;
@@ -126,6 +128,8 @@ enum Hit {
     TabShelf,
     TabFocus,
     TabQuick,
+    PagePrev,
+    PageNext,
     Collapse,
     Prev,
     PlayPause,
@@ -253,6 +257,7 @@ struct State {
     last_frame: Instant,
     frame_queued: bool,
     animating: bool,
+    last_bounds: [i32; 4],
     frame: Option<Buffer>,
     // Media (SMTC)
     smtc: Option<SmtcClient>,
@@ -306,10 +311,10 @@ impl DynamicIsland {
 
         let cfg = Config::load(root).unwrap_or_default();
         let (mon, dpi) = primary_monitor_rect();
-        let w = (COMPACT_IDLE_W * dpi).round() as i32;
-        let h = (COMPACT_IDLE_H * dpi).round() as i32;
+        let w = (CANVAS_W * dpi).round() as i32;
+        let h = (CANVAS_H * dpi).round() as i32;
         let x = mon.left + ((mon.right - mon.left) - w) / 2;
-        let y = mon.top + (3.0 * dpi).round() as i32;
+        let y = mon.top;
 
         let mut state = Box::new(RefCell::new(State {
             hwnd: null_mut(),
@@ -328,6 +333,7 @@ impl DynamicIsland {
             last_frame: Instant::now(),
             frame_queued: false,
             animating: false,
+            last_bounds: [x, y, w, h],
             frame: None,
             smtc: None,
             media: SmtcState::default(),
@@ -577,12 +583,15 @@ impl State {
     unsafe fn sync_window_bounds(&mut self) {
         let (mon, dpi) = primary_monitor_rect();
         self.dpi = dpi;
-        let (dw, dh) = self.current_size_dip();
-        let w = (dw * dpi).round().max(80.0) as i32;
-        let h = (dh * dpi).round().max(20.0) as i32;
+        let w = (CANVAS_W * dpi).round() as i32;
+        let h = (CANVAS_H * dpi).round() as i32;
         let x = mon.left + ((mon.right - mon.left) - w) / 2;
-        let y = mon.top + (3.0 * dpi).round() as i32;
-        SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+        let y = mon.top;
+        let next = [x, y, w, h];
+        if next != self.last_bounds {
+            self.last_bounds = next;
+            SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+        }
     }
 
     unsafe fn arm_anim(&mut self) {
@@ -744,7 +753,6 @@ impl State {
         self.frame_queued = false;
         self.expand_spring.step(dt);
         self.peek_spring.step(dt);
-        self.sync_window_bounds();
         if self.expand_spring.settled() && self.peek_spring.settled() {
             self.animating = false;
             self.frame_clock = None;
@@ -759,50 +767,60 @@ impl State {
         if r.right <= 0 || r.bottom <= 0 {
             return;
         }
-        let w = r.right as f32 / self.dpi;
-        let h = r.bottom as f32 / self.dpi;
-        let radius = if self.expanded || self.expand_spring.value() > 0.35 {
-            24.0
+        let canvas_w = r.right as f32 / self.dpi;
+        let (nw, nh) = self.current_size_dip();
+        let ox = (canvas_w - nw) * 0.5;
+        let t = self.expand_spring.value().clamp(0.0, 1.0);
+        let ear_r = if self.dodged && !self.expanded {
+            0.0
         } else {
-            (h * 0.5).min(13.0)
+            9.0 + 6.0 * t
+        };
+        let bot_r = if self.dodged && !self.expanded {
+            2.0
+        } else {
+            12.0 + 11.0 * t
         };
 
         let Some(mut frame) = self
             .frame
             .take()
-            .filter(|b| b.matches_geometry(r.right, r.bottom, self.dpi, radius))
-            .or_else(|| Buffer::new(r.right, r.bottom, self.dpi, radius))
+            .filter(|b| b.matches_geometry(r.right, r.bottom, self.dpi, 0.0))
+            .or_else(|| Buffer::new(r.right, r.bottom, self.dpi, 0.0))
         else {
             return;
         };
 
-        let bg_brush = CreateSolidBrush(rgb(8, 10, 14));
-        FillRect(frame.dc, &r, bg_brush);
-        DeleteObject(bg_brush);
+        frame.pixels_mut().fill(0);
+        paint_notch_shape(
+            frame.pixels_mut(),
+            r.right as usize,
+            r.bottom as usize,
+            self.dpi,
+            canvas_w * 0.5,
+            nw,
+            nh,
+            ear_r,
+            bot_r,
+            self.hover_pill && !self.expanded,
+        );
 
         let _batch = render::AlphaBatch::new(frame.dc, self.dpi);
-        frame.background_alpha_for(self.hwnd, 248);
-
         self.hits.clear();
         let c = Canvas::new(frame.dc, self.dpi);
-        let pane = [0.5, 0.5, w - 0.5, h - 0.5];
-        c.round(pane, radius, rgb(8, 10, 15), 250, false, false);
-        let rim_alpha = if self.hover_pill && !self.expanded { 74 } else { 38 };
-        c.stroke(pane, radius, rgb(255, 255, 255), rim_alpha, 1.0);
 
-        let t = self.expand_spring.value().clamp(0.0, 1.0);
         if t < 0.45 {
-            self.paint_compact(&c, w, h);
+            self.paint_compact(&c, ox, nw, nh);
         } else {
-            self.paint_expanded(&c, w, h);
+            self.paint_expanded(&c, ox, nw, nh);
         }
 
         drop(c);
-        frame.present(self.hwnd);
+        frame.present_with_alpha(self.hwnd, true);
         self.frame = Some(frame);
     }
 
-    fn paint_compact(&self, c: &Canvas, w: f32, h: f32) {
+    fn paint_compact(&self, c: &Canvas, ox: f32, w: f32, h: f32) {
         let cy = h * 0.5;
         let ink = rgb(245, 247, 252);
         let green = rgb(52, 211, 153);
@@ -810,23 +828,23 @@ impl State {
         let icon_px = (14.0 * self.dpi * 2.0).round() as u32;
 
         if self.dodged && !self.expanded {
-            c.round([2.0, 1.0, w - 2.0, h - 1.0], 2.0, rgb(255, 255, 255), 110, false, false);
+            c.round([ox + 2.0, 1.0, ox + w - 2.0, h - 1.0], 2.0, rgb(255, 255, 255), 110, false, false);
             return;
         }
         if let Some(hud) = &self.hud {
             match hud {
                 HudKind::Text(txt) => {
-                    c.round([10.0, cy - 4.0, 18.0, cy + 4.0], 4.0, green, 255, false, false);
-                    c.text_weighted(txt, [24.0, 0.0, w - 10.0, h], 11.0, 600, ink, 1);
+                    c.round([ox + 12.0, cy - 4.0, ox + 20.0, cy + 4.0], 4.0, green, 255, false, false);
+                    c.text_weighted(txt, [ox + 26.0, 0.0, ox + w - 12.0, h], 11.0, 600, ink, 1);
                 }
                 HudKind::Notification { app, title, body } => {
-                    let badge = [12.0, 14.0, 50.0, 52.0];
+                    let badge = [ox + 14.0, 14.0, ox + 52.0, 52.0];
                     c.round(badge, 12.0, rgb(59, 130, 246), 235, false, false);
                     let ch = app.chars().next().unwrap_or('N').to_uppercase().to_string();
                     c.text_weighted(&ch, badge, 18.0, 700, ink, 1);
-                    c.text_weighted(&clip_text(app, 22), [60.0, 10.0, w - 14.0, 24.0], 10.0, 600, rgb(148, 163, 184), 0);
-                    c.text_weighted(&clip_text(title, 34), [60.0, 24.0, w - 14.0, 42.0], 12.0, 600, ink, 0);
-                    c.text_weighted(&clip_text(body, 42), [60.0, 42.0, w - 14.0, 60.0], 11.0, 400, rgb(203, 213, 225), 0);
+                    c.text_weighted(&clip_text(app, 22), [ox + 62.0, 10.0, ox + w - 14.0, 24.0], 10.0, 600, rgb(148, 163, 184), 0);
+                    c.text_weighted(&clip_text(title, 34), [ox + 62.0, 24.0, ox + w - 14.0, 42.0], 12.0, 600, ink, 0);
+                    c.text_weighted(&clip_text(body, 42), [ox + 62.0, 42.0, ox + w - 14.0, 60.0], 11.0, 400, rgb(203, 213, 225), 0);
                 }
                 HudKind::Volume(lvl, muted) => {
                     let builder = if *muted || *lvl < 0.01 {
@@ -836,17 +854,17 @@ impl State {
                     };
                     let key = if *muted { "di_vol_m" } else { "di_vol" };
                     icons::draw_icon(key, icon_px, ink, builder, |img| {
-                        c.image(img, [10.0, cy - 6.5, 23.0, cy + 6.5]);
+                        c.image(img, [ox + 12.0, cy - 6.5, ox + 25.0, cy + 6.5]);
                     });
-                    let bx0 = 30.0;
-                    let bw = (w - 72.0).max(40.0);
+                    let bx0 = ox + 32.0;
+                    let bw = (w - 76.0).max(40.0);
                     c.round([bx0, cy - 2.5, bx0 + bw, cy + 2.5], 2.5, rgb(255, 255, 255), 42, false, false);
                     let fw = if *muted { 0.0 } else { (bw * lvl.clamp(0.0, 1.0)).max(3.0) };
                     if fw > 0.0 {
                         c.round([bx0, cy - 2.5, bx0 + fw, cy + 2.5], 2.5, rgb(96, 165, 250), 250, false, false);
                     }
                     let pct = format!("{}%", (lvl * 100.0).round() as i32);
-                    c.text_weighted(&pct, [w - 38.0, 0.0, w - 8.0, h], 10.5, 600, ink, 2);
+                    c.text_weighted(&pct, [ox + w - 40.0, 0.0, ox + w - 10.0, h], 10.5, 600, ink, 2);
                 }
             }
             return;
@@ -854,20 +872,20 @@ impl State {
 
         if self.media.playing {
             if let Some(img) = &self.art_img {
-                c.image(img, [8.0, cy - 7.5, 23.0, cy + 7.5]);
+                c.image(img, [ox + 10.0, cy - 7.5, ox + 25.0, cy + 7.5]);
             } else {
-                c.round([9.0, cy - 5.5, 20.0, cy + 5.5], 5.5, self.art_accent, 255, false, false);
+                c.round([ox + 11.0, cy - 5.5, ox + 22.0, cy + 5.5], 5.5, self.art_accent, 255, false, false);
             }
             let title = if self.media.title.is_empty() {
                 "Now Playing"
             } else {
                 &self.media.title
             };
-            c.text_weighted(&clip_text(title, 20), [28.0, 0.0, w - 38.0, h], 10.5, 600, ink, 1);
+            c.text_weighted(&clip_text(title, 20), [ox + 30.0, 0.0, ox + w - 38.0, h], 10.5, 600, ink, 1);
             for i in 0..4 {
                 let phase = ((self.eq_phase + i * 3) % 10) as f32 / 10.0;
                 let bar_h = 3.5 + (phase * std::f32::consts::PI).sin() * 8.5;
-                let bx = w - 29.0 + i as f32 * 4.8;
+                let bx = ox + w - 31.0 + i as f32 * 4.8;
                 c.round(
                     [bx, cy - bar_h * 0.5, bx + 2.6, cy + bar_h * 0.5],
                     1.3,
@@ -885,9 +903,9 @@ impl State {
                 FocusMode::Pomodoro => self.timer_left_secs,
                 FocusMode::Stopwatch => self.stopwatch_secs,
             };
-            c.round([12.0, cy - 4.5, 21.0, cy + 4.5], 4.5, orange, 255, false, false);
+            c.round([ox + 14.0, cy - 4.5, ox + 23.0, cy + 4.5], 4.5, orange, 255, false, false);
             let txt = format!("{:02}:{:02}", secs / 60, secs % 60);
-            c.text_weighted(&txt, [26.0, 0.0, w - 12.0, h], 11.5, 600, ink, 1);
+            c.text_weighted(&txt, [ox + 28.0, 0.0, ox + w - 14.0, h], 11.5, 600, ink, 1);
             return;
         }
 
@@ -896,143 +914,174 @@ impl State {
         } else {
             self.last_clock_str.clone()
         };
-        let ix = 16.0;
+        let ix = ox + 18.0;
         c.stroke([ix - 5.5, cy - 5.5, ix + 5.5, cy + 5.5], 5.5, green, 240, 1.8);
         c.round([ix - 2.0, cy - 2.0, ix + 2.0, cy + 2.0], 2.0, green, 240, false, false);
 
         if !self.shelf_files.is_empty() {
-            c.text_weighted(&clock_str, [28.0, 0.0, w - 54.0, h], 11.2, 600, ink, 1);
+            c.text_weighted(&clock_str, [ox + 30.0, 0.0, ox + w - 54.0, h], 11.2, 600, ink, 1);
             let badge = format!("{}", self.shelf_files.len());
             icons::draw_icon("di_clip", icon_px, rgb(124, 156, 255), icons::svg_paperclip, |img| {
-                c.image(img, [w - 44.0, cy - 6.0, w - 32.0, cy + 6.0]);
+                c.image(img, [ox + w - 44.0, cy - 6.0, ox + w - 32.0, cy + 6.0]);
             });
-            c.text_weighted(&badge, [w - 30.0, 0.0, w - 10.0, h], 10.5, 700, rgb(124, 156, 255), 0);
+            c.text_weighted(&badge, [ox + w - 30.0, 0.0, ox + w - 12.0, h], 10.5, 700, rgb(124, 156, 255), 0);
         } else {
-            c.text_weighted(&clock_str, [28.0, 0.0, w - 10.0, h], 11.5, 600, ink, 1);
+            c.text_weighted(&clock_str, [ox + 30.0, 0.0, ox + w - 12.0, h], 11.5, 600, ink, 1);
         }
     }
 
-    fn paint_expanded(&mut self, c: &Canvas, w: f32, h: f32) {
+    fn paint_expanded(&mut self, c: &Canvas, ox: f32, w: f32, h: f32) {
         let ink = rgb(245, 247, 252);
-        let muted = rgb(164, 174, 192);
+        let muted = rgb(148, 158, 176);
         let accent = rgb(124, 156, 255);
         let icon_px = (18.0 * self.dpi * 2.0).round() as u32;
 
-        // 4-Tab Header Bar + Collapse button
+        // Subtle side page-switch chevrons (< and >)
+        let left_arrow = [ox + 3.0, h * 0.5 - 16.0, ox + 19.0, h * 0.5 + 16.0];
+        let right_arrow = [ox + w - 19.0, h * 0.5 - 16.0, ox + w - 3.0, h * 0.5 + 16.0];
+        c.text_weighted(
+            "‹",
+            left_arrow,
+            15.0,
+            500,
+            if self.hover == Some(Hit::PagePrev) { ink } else { muted },
+            1,
+        );
+        c.text_weighted(
+            "›",
+            right_arrow,
+            15.0,
+            500,
+            if self.hover == Some(Hit::PageNext) { ink } else { muted },
+            1,
+        );
+        self.hits.push((Hit::PagePrev, left_arrow));
+        self.hits.push((Hit::PageNext, right_arrow));
+
+        match self.tab {
+            Tab::Media => self.paint_tab_media(c, ox, w, h, ink, muted, icon_px),
+            Tab::Shelf => self.paint_tab_shelf(c, ox, w, h, ink, muted, accent, icon_px),
+            Tab::Focus => self.paint_tab_focus(c, ox, w, h, ink, muted, accent),
+            Tab::Quick => self.paint_tab_quick(c, ox, w, h, ink, muted, accent, icon_px),
+        }
+
+        // Sleek bottom iOS/macOS pagination dots (━ • • •)
         let tabs = [
-            (Tab::Media, Hit::TabMedia, crate::locale::tr("Media", "Nhạc")),
-            (Tab::Shelf, Hit::TabShelf, crate::locale::tr("Shelf", "Khay file")),
-            (Tab::Focus, Hit::TabFocus, crate::locale::tr("Focus", "Tập trung")),
-            (Tab::Quick, Hit::TabQuick, crate::locale::tr("Quick", "Nhanh")),
+            (Tab::Media, Hit::TabMedia),
+            (Tab::Shelf, Hit::TabShelf),
+            (Tab::Focus, Hit::TabFocus),
+            (Tab::Quick, Hit::TabQuick),
         ];
-        let tab_w = (w - 58.0) / 4.0;
-        for (i, (tb, hit, label)) in tabs.into_iter().enumerate() {
-            let x0 = 12.0 + i as f32 * (tab_w + 2.0);
-            let rect = [x0, 10.0, x0 + tab_w, 32.0];
+        let total_dots_w = 18.0 + 3.0 * 5.0 + 3.0 * 7.0;
+        let mut dx = ox + (w - total_dots_w) * 0.5;
+        let dy = h - 12.0;
+        for (tb, hit) in tabs {
             let active = self.tab == tb;
+            let dw = if active { 18.0 } else { 5.0 };
+            let dh = if active { 4.0 } else { 5.0 };
             c.round(
-                rect,
-                8.0,
+                [dx, dy - dh * 0.5, dx + dw, dy + dh * 0.5],
+                dh * 0.5,
                 rgb(255, 255, 255),
                 if active {
-                    38
+                    240
                 } else if self.hover == Some(hit) {
-                    18
+                    155
                 } else {
-                    0
+                    78
                 },
                 false,
                 false,
             );
-            c.text_weighted(label, rect, 11.0, 600, if active { ink } else { muted }, 1);
-            self.hits.push((hit, rect));
-        }
-
-        let close_btn = [w - 34.0, 10.0, w - 12.0, 32.0];
-        if self.hover == Some(Hit::Collapse) {
-            c.round(close_btn, 8.0, rgb(255, 255, 255), 26, false, false);
-        }
-        let ccx = (close_btn[0] + close_btn[2]) * 0.5;
-        let ccy = (close_btn[1] + close_btn[3]) * 0.5;
-        icons::draw_icon("di_close", icon_px, muted, icons::svg_close, |img| {
-            c.image(img, [ccx - 6.5, ccy - 6.5, ccx + 6.5, ccy + 6.5]);
-        });
-        self.hits.push((Hit::Collapse, close_btn));
-
-        match self.tab {
-            Tab::Media => self.paint_tab_media(c, w, h, ink, muted, icon_px),
-            Tab::Shelf => self.paint_tab_shelf(c, w, h, ink, muted, accent, icon_px),
-            Tab::Focus => self.paint_tab_focus(c, w, h, ink, muted, accent),
-            Tab::Quick => self.paint_tab_quick(c, w, h, ink, muted, accent, icon_px),
+            self.hits.push((hit, [dx - 3.0, dy - 8.0, dx + dw + 3.0, dy + 8.0]));
+            dx += dw + 7.0;
         }
     }
 
-    fn paint_tab_media(&mut self, c: &Canvas, w: f32, h: f32, ink: u32, muted: u32, icon_px: u32) {
+    fn paint_tab_media(&mut self, c: &Canvas, ox: f32, w: f32, h: f32, ink: u32, muted: u32, icon_px: u32) {
         let accent = self.art_accent;
-        let art_r = [16.0, 44.0, 92.0, 120.0];
+        let green = rgb(52, 211, 153);
+
+        // Minimalist 56x56 Album Art on top-left
+        let art_r = [ox + 24.0, 18.0, ox + 80.0, 74.0];
         if let Some(img) = &self.art_img {
             c.image(img, art_r);
-            c.stroke(art_r, 12.0, rgb(255, 255, 255), 40, 1.0);
+            c.stroke(art_r, 12.0, rgb(255, 255, 255), 36, 1.0);
         } else {
-            c.round(art_r, 14.0, rgb(26, 34, 52), 255, false, false);
+            c.round(art_r, 14.0, rgb(32, 34, 40), 255, false, false);
             let acx = (art_r[0] + art_r[2]) * 0.5;
             let acy = (art_r[1] + art_r[3]) * 0.5;
             icons::draw_icon(
                 "di_note",
-                (28.0 * self.dpi * 2.0).round() as u32,
-                accent,
+                (26.0 * self.dpi * 2.0).round() as u32,
+                muted,
                 icons::svg_music_note,
                 |img| {
-                    c.image(img, [acx - 14.0, acy - 14.0, acx + 14.0, acy + 14.0]);
+                    c.image(img, [acx - 13.0, acy - 13.0, acx + 13.0, acy + 13.0]);
                 },
             );
         }
 
+        // Top-right status line: green battery/power ring + Date & Time
+        let gx = ox + 98.0;
+        let gy = 27.0;
+        c.stroke([gx - 6.0, gy - 6.0, gx + 6.0, gy + 6.0], 6.0, green, 245, 2.0);
+        c.round([gx - 2.0, gy - 2.0, gx + 2.0, gy + 2.0], 2.0, green, 245, false, false);
+        let dt_str = format_island_datetime();
+        c.text_weighted(&dt_str, [ox + 112.0, 18.0, ox + w - 24.0, 36.0], 11.2, 500, ink, 0);
+
         let title = if self.media.has_session && !self.media.title.is_empty() {
-            clip_text(&self.media.title, 28)
+            clip_text(&self.media.title, 26)
         } else {
-            crate::locale::tr("Nothing Playing", "Chưa có nhạc phát").to_owned()
+            crate::locale::tr("Not Playing", "Chưa phát nhạc").to_owned()
         };
         let artist = if self.media.has_session && !self.media.artist.is_empty() {
             clip_text(&self.media.artist, 30)
         } else {
-            crate::locale::tr("Play music in Spotify, Chrome or YouTube", "Mở nhạc trên Spotify, Cốc Cốc hoặc Chrome").to_owned()
+            String::new()
         };
+        c.text_weighted(&title, [ox + 92.0, 39.0, ox + w - 24.0, 60.0], 14.5, 700, ink, 0);
+        if !artist.is_empty() {
+            c.text_weighted(&artist, [ox + 92.0, 58.0, ox + w - 24.0, 74.0], 11.0, 400, muted, 0);
+        }
 
-        c.text_weighted(&title, [104.0, 44.0, w - 16.0, 64.0], 13.5, 600, ink, 0);
-        c.text_weighted(&artist, [104.0, 64.0, w - 16.0, 82.0], 11.0, 400, muted, 0);
+        // Interactive Seek Bar + 00:00 / -00:00 timestamps
+        let sy = 96.0;
+        let seek_r = [ox + 64.0, sy - 6.0, ox + w - 68.0, sy + 12.0];
+        let pos_s = format_mmss(self.media.position.max(0.0) as u32);
+        let rem = (self.media.duration - self.media.position).max(0.0) as u32;
+        let rem_s = format!("-{}", format_mmss(rem));
+        c.text_weighted(&pos_s, [ox + 22.0, sy - 6.0, ox + 60.0, sy + 10.0], 10.5, 500, muted, 0);
+        c.text_weighted(&rem_s, [ox + w - 64.0, sy - 6.0, ox + w - 22.0, sy + 10.0], 10.5, 500, muted, 2);
 
-        // Transport controls + inline volume
-        let by = 90.0;
-        let prev_r = [104.0, by, 140.0, by + 28.0];
-        let play_r = [146.0, by, 188.0, by + 28.0];
-        let next_r = [194.0, by, 230.0, by + 28.0];
+        c.round([seek_r[0], sy, seek_r[2], sy + 4.5], 2.2, rgb(255, 255, 255), 38, false, false);
+        if self.media.duration > 0.5 {
+            let frac = (self.media.position / self.media.duration).clamp(0.0, 1.0) as f32;
+            let sw = (seek_r[2] - seek_r[0]) * frac;
+            c.round([seek_r[0], sy, seek_r[0] + sw.max(4.0), sy + 4.5], 2.2, accent, 245, false, false);
+            c.round([seek_r[0] + sw - 4.0, sy - 1.8, seek_r[0] + sw + 4.0, sy + 6.2], 4.0, ink, 255, false, false);
+        }
+        self.hits.push((Hit::SeekBar, seek_r));
 
-        for (hit, rect, key, primary) in [
-            (Hit::Prev, prev_r, "di_prev", false),
+        // Centered clean transport controls (<< ▶ >>) + right volume button
+        let by = h - 62.0;
+        let mid_x = ox + w * 0.5;
+        let prev_r = [mid_x - 66.0, by, mid_x - 28.0, by + 32.0];
+        let play_r = [mid_x - 20.0, by, mid_x + 20.0, by + 32.0];
+        let next_r = [mid_x + 28.0, by, mid_x + 66.0, by + 32.0];
+
+        for (hit, rect, key) in [
+            (Hit::Prev, prev_r, "di_prev"),
             (
                 Hit::PlayPause,
                 play_r,
                 if self.media.playing { "di_pause" } else { "di_play" },
-                true,
             ),
-            (Hit::Next, next_r, "di_next", false),
+            (Hit::Next, next_r, "di_next"),
         ] {
-            let alpha = if primary {
-                230
-            } else if self.hover == Some(hit) {
-                44
-            } else {
-                22
-            };
-            c.round(
-                rect,
-                9.0,
-                if primary { accent } else { rgb(255, 255, 255) },
-                alpha,
-                false,
-                false,
-            );
+            if self.hover == Some(hit) {
+                c.round(rect, 10.0, rgb(255, 255, 255), 28, false, false);
+            }
             let bx = (rect[0] + rect[2]) * 0.5;
             let byc = (rect[1] + rect[3]) * 0.5;
             let builder = match key {
@@ -1041,56 +1090,35 @@ impl State {
                 "di_play" => icons::svg_media_play,
                 _ => icons::svg_media_next,
             };
-            icons::draw_icon(key, icon_px, if primary { rgb(10, 14, 20) } else { ink }, builder, |img| {
-                c.image(img, [bx - 7.5, byc - 7.5, bx + 7.5, byc + 7.5]);
+            let ic = if self.media.has_session { ink } else { muted };
+            icons::draw_icon(key, icon_px, ic, builder, |img| {
+                c.image(img, [bx - 9.0, byc - 9.0, bx + 9.0, byc + 9.0]);
             });
             self.hits.push((hit, rect));
         }
 
-        // Inline mini volume bar right of transport buttons
-        let mute_r = [242.0, by, 266.0, by + 28.0];
+        // Right-aligned Volume Mute button
+        let mute_r = [ox + w - 54.0, by, ox + w - 24.0, by + 32.0];
+        if self.hover == Some(Hit::MuteToggle) {
+            c.round(mute_r, 9.0, rgb(255, 255, 255), 26, false, false);
+        }
         let vol_builder = if self.vol_muted { icons::svg_volume_mute } else { icons::svg_volume };
         icons::draw_icon(
             if self.vol_muted { "di_vm2" } else { "di_v2" },
             icon_px,
-            muted,
+            ink,
             vol_builder,
             |img| {
-                c.image(img, [246.0, by + 6.5, 261.0, by + 21.5]);
+                c.image(img, [ox + w - 47.0, by + 8.0, ox + w - 31.0, by + 24.0]);
             },
         );
         self.hits.push((Hit::MuteToggle, mute_r));
-
-        let vol_r = [270.0, by + 6.0, w - 16.0, by + 22.0];
-        let vcy = (vol_r[1] + vol_r[3]) * 0.5;
-        c.round([vol_r[0], vcy - 2.5, vol_r[2], vcy + 2.5], 2.5, rgb(255, 255, 255), 38, false, false);
-        let vw = (vol_r[2] - vol_r[0]) * if self.vol_muted { 0.0 } else { self.vol_level.clamp(0.0, 1.0) };
-        if vw > 2.0 {
-            c.round([vol_r[0], vcy - 2.5, vol_r[0] + vw, vcy + 2.5], 2.5, rgb(124, 156, 255), 240, false, false);
-        }
-        self.hits.push((Hit::VolumeBar, vol_r));
-
-        // Interactive Seek Bar + MM:SS timestamps
-        let sy = h - 34.0;
-        let seek_r = [56.0, sy - 6.0, w - 56.0, sy + 12.0];
-        let pos_s = format_mmss(self.media.position.max(0.0) as u32);
-        let dur_s = format_mmss(self.media.duration.max(0.0) as u32);
-        c.text_weighted(&pos_s, [14.0, sy - 6.0, 52.0, sy + 10.0], 10.0, 500, muted, 0);
-        c.text_weighted(&dur_s, [w - 52.0, sy - 6.0, w - 14.0, sy + 10.0], 10.0, 500, muted, 2);
-
-        c.round([seek_r[0], sy, seek_r[2], sy + 4.5], 2.2, rgb(255, 255, 255), 36, false, false);
-        if self.media.duration > 0.5 {
-            let frac = (self.media.position / self.media.duration).clamp(0.0, 1.0) as f32;
-            let sw = (seek_r[2] - seek_r[0]) * frac;
-            c.round([seek_r[0], sy, seek_r[0] + sw.max(4.0), sy + 4.5], 2.2, accent, 245, false, false);
-            c.round([seek_r[0] + sw - 4.0, sy - 1.8, seek_r[0] + sw + 4.0, sy + 6.2], 4.0, ink, 255, false, false);
-        }
-        self.hits.push((Hit::SeekBar, seek_r));
     }
 
     fn paint_tab_shelf(
         &mut self,
         c: &Canvas,
+        ox: f32,
         w: f32,
         h: f32,
         ink: u32,
@@ -1098,17 +1126,25 @@ impl State {
         accent: u32,
         icon_px: u32,
     ) {
+        c.text_weighted(
+            crate::locale::tr("File Shelf", "Khay giữ tệp"),
+            [ox + 24.0, 12.0, ox + w - 24.0, 32.0],
+            12.0,
+            600,
+            muted,
+            1,
+        );
         if self.shelf_files.is_empty() {
-            let zone = [16.0, 44.0, w - 16.0, h - 16.0];
+            let zone = [ox + 22.0, 38.0, ox + w - 22.0, h - 26.0];
             c.round(zone, 14.0, rgb(255, 255, 255), 14, false, false);
-            c.stroke(zone, 14.0, rgb(255, 255, 255), 42, 1.0);
-            let cx = w * 0.5;
+            c.stroke(zone, 14.0, rgb(255, 255, 255), 36, 1.0);
+            let cx = ox + w * 0.5;
             icons::draw_icon("di_clip_big", (26.0 * self.dpi * 2.0).round() as u32, accent, icons::svg_paperclip, |img| {
-                c.image(img, [cx - 13.0, 64.0, cx + 13.0, 90.0]);
+                c.image(img, [cx - 13.0, 56.0, cx + 13.0, 82.0]);
             });
             c.text_weighted(
                 crate::locale::tr("Drop files onto Dynamic Island", "Kéo thả tệp vào Dynamic Island"),
-                [24.0, 96.0, w - 24.0, 118.0],
+                [ox + 26.0, 88.0, ox + w - 26.0, 110.0],
                 12.5,
                 600,
                 ink,
@@ -1116,7 +1152,7 @@ impl State {
             );
             c.text_weighted(
                 crate::locale::tr("Hold files temporarily & copy to any app", "Giữ tạm tệp & sao chép nhanh sang ứng dụng khác"),
-                [24.0, 118.0, w - 24.0, 138.0],
+                [ox + 26.0, 110.0, ox + w - 26.0, 130.0],
                 10.5,
                 400,
                 muted,
@@ -1125,14 +1161,13 @@ impl State {
             return;
         }
 
-        // 2x2 grid of up to 4 pinned shelf files
-        let col_w = (w - 40.0) * 0.5;
-        let row_h = 36.0;
+        let col_w = (w - 52.0) * 0.5;
+        let row_h = 34.0;
         for (i, path) in self.shelf_files.iter().take(4).enumerate() {
             let col = (i % 2) as f32;
             let row = (i / 2) as f32;
-            let x0 = 16.0 + col * (col_w + 8.0);
-            let y0 = 44.0 + row * (row_h + 8.0);
+            let x0 = ox + 22.0 + col * (col_w + 8.0);
+            let y0 = 38.0 + row * (row_h + 8.0);
             let rect = [x0, y0, x0 + col_w, y0 + row_h];
             let hit = Hit::ShelfItem(i);
             c.round(
@@ -1151,7 +1186,7 @@ impl State {
                 c.image(img, [x0 + 8.0, y0 + 10.0, x0 + 22.0, y0 + 24.0]);
             });
             c.text_weighted(
-                &clip_text(fname, 18),
+                &clip_text(fname, 17),
                 [x0 + 28.0, y0, rect[2] - 8.0, rect[3]],
                 11.0,
                 500,
@@ -1161,10 +1196,9 @@ impl State {
             self.hits.push((hit, rect));
         }
 
-        // Bottom actions: Copy All to Clipboard (CF_HDROP) & Clear Shelf
-        let by = h - 38.0;
-        let copy_r = [16.0, by, w - 114.0, by + 26.0];
-        let clear_r = [w - 106.0, by, w - 16.0, by + 26.0];
+        let by = h - 54.0;
+        let copy_r = [ox + 22.0, by, ox + w - 118.0, by + 26.0];
+        let clear_r = [ox + w - 110.0, by, ox + w - 22.0, by + 26.0];
         c.round(copy_r, 9.0, accent, 225, false, false);
         c.text_weighted(
             &format!(
@@ -1192,7 +1226,15 @@ impl State {
         self.hits.push((Hit::ShelfClear, clear_r));
     }
 
-    fn paint_tab_focus(&mut self, c: &Canvas, w: f32, h: f32, ink: u32, muted: u32, accent: u32) {
+    fn paint_tab_focus(&mut self, c: &Canvas, ox: f32, w: f32, h: f32, ink: u32, muted: u32, accent: u32) {
+        c.text_weighted(
+            crate::locale::tr("Focus Timer", "Hẹn giờ Tập trung"),
+            [ox + 24.0, 10.0, ox + w - 24.0, 28.0],
+            11.5,
+            600,
+            muted,
+            1,
+        );
         let secs = match self.focus_mode {
             FocusMode::Pomodoro => self.timer_left_secs,
             FocusMode::Stopwatch => self.stopwatch_secs,
@@ -1205,9 +1247,8 @@ impl State {
             _ => 0.0,
         };
 
-        // SVG progress ring + MM:SS readout on left
-        let ring_r = [18.0, 44.0, 102.0, 128.0];
-        let ring_px = (84.0 * self.dpi * 2.0).round() as u32;
+        let ring_r = [ox + 22.0, 34.0, ox + 104.0, 116.0];
+        let ring_px = (82.0 * self.dpi * 2.0).round() as u32;
         let pct_bucket = (frac * 100.0).round() as u32;
         let col_hex = if self.focus_mode == FocusMode::Pomodoro { "#fb923c" } else { "#38bdf8" };
         let key = format!("di_tr_{}_{}", pct_bucket, self.focus_mode as u8);
@@ -1215,10 +1256,9 @@ impl State {
             c.image(img, ring_r);
         });
         let txt = format!("{:02}:{:02}", secs / 60, secs % 60);
-        c.text_weighted(&txt, ring_r, 19.0, 700, ink, 1);
+        c.text_weighted(&txt, ring_r, 18.5, 700, ink, 1);
 
-        // Right side: Mode toggle + Presets + Start/Reset
-        let mode_r = [118.0, 44.0, w - 16.0, 66.0];
+        let mode_r = [ox + 118.0, 34.0, ox + w - 22.0, 56.0];
         c.round(
             mode_r,
             8.0,
@@ -1229,8 +1269,8 @@ impl State {
         );
         c.text_weighted(
             match self.focus_mode {
-                FocusMode::Pomodoro => crate::locale::tr("Mode: Pomodoro (click to switch)", "Chế độ: Pomodoro (bấm đổi)"),
-                FocusMode::Stopwatch => crate::locale::tr("Mode: Stopwatch (click to switch)", "Chế độ: Bấm giờ (bấm đổi)"),
+                FocusMode::Pomodoro => crate::locale::tr("Mode: Pomodoro (switch)", "Chế độ: Pomodoro (đổi)"),
+                FocusMode::Stopwatch => crate::locale::tr("Mode: Stopwatch (switch)", "Chế độ: Bấm giờ (đổi)"),
             },
             mode_r,
             10.5,
@@ -1241,7 +1281,7 @@ impl State {
         self.hits.push((Hit::FocusModeToggle, mode_r));
 
         if self.focus_mode == FocusMode::Pomodoro {
-            let pw = (w - 152.0) / 4.0;
+            let pw = (w - 158.0) / 4.0;
             for (i, (hit, mins, label)) in [
                 (Hit::Preset5, 5, "5m"),
                 (Hit::Preset15, 15, "15m"),
@@ -1251,8 +1291,8 @@ impl State {
             .into_iter()
             .enumerate()
             {
-                let x0 = 118.0 + i as f32 * (pw + 6.0);
-                let rect = [x0, 72.0, x0 + pw, 94.0];
+                let x0 = ox + 118.0 + i as f32 * (pw + 6.0);
+                let rect = [x0, 62.0, x0 + pw, 84.0];
                 let active = self.timer_total_secs == mins * 60;
                 c.round(
                     rect,
@@ -1267,8 +1307,8 @@ impl State {
             }
         }
 
-        let start_r = [118.0, 100.0, 250.0, 126.0];
-        let reset_r = [258.0, 100.0, w - 16.0, 126.0];
+        let start_r = [ox + 118.0, 90.0, ox + 250.0, 116.0];
+        let reset_r = [ox + 258.0, 90.0, ox + w - 22.0, 116.0];
         c.round(
             start_r,
             9.0,
@@ -1302,8 +1342,7 @@ impl State {
         c.text_weighted(crate::locale::tr("Reset", "Đặt lại"), reset_r, 11.5, 600, ink, 1);
         self.hits.push((Hit::FocusReset, reset_r));
 
-        // Bottom 1-line Focus Goal Pin
-        let goal_r = [16.0, h - 38.0, w - 16.0, h - 12.0];
+        let goal_r = [ox + 22.0, h - 54.0, ox + w - 22.0, h - 28.0];
         c.round(
             goal_r,
             8.0,
@@ -1315,7 +1354,7 @@ impl State {
         let goal_txt = if self.focus_note.trim().is_empty() {
             crate::locale::tr("Click to pin a 1-line focus goal…", "Bấm để ghim mục tiêu tập trung 1 dòng…").to_owned()
         } else {
-            format!("• {}", clip_text(&self.focus_note, 42))
+            format!("• {}", clip_text(&self.focus_note, 40))
         };
         c.text_weighted(
             &goal_txt,
@@ -1331,6 +1370,7 @@ impl State {
     fn paint_tab_quick(
         &mut self,
         c: &Canvas,
+        ox: f32,
         w: f32,
         h: f32,
         ink: u32,
@@ -1338,22 +1378,28 @@ impl State {
         accent: u32,
         icon_px: u32,
     ) {
-        // Today's Agenda box
-        let ag_r = [16.0, 44.0, w - 16.0, 114.0];
+        c.text_weighted(
+            crate::locale::tr("Quick Hub", "Tiện ích nhanh"),
+            [ox + 24.0, 10.0, ox + w - 24.0, 28.0],
+            11.5,
+            600,
+            muted,
+            1,
+        );
+        let ag_r = [ox + 22.0, 34.0, ox + w - 22.0, 104.0];
         c.round(ag_r, 12.0, rgb(255, 255, 255), 16, false, false);
         icons::draw_icon("di_cal", icon_px, accent, icons::svg_calendar_small, |img| {
-            c.image(img, [26.0, 52.0, 40.0, 66.0]);
+            c.image(img, [ox + 32.0, 42.0, ox + 46.0, 56.0]);
         });
         c.text_weighted(
             crate::locale::tr("Today's Agenda", "Lịch hôm nay"),
-            [46.0, 50.0, w - 134.0, 68.0],
+            [ox + 52.0, 40.0, ox + w - 134.0, 58.0],
             11.5,
             600,
             ink,
             0,
         );
-        // 1-Click Escape Hatch back to Windows Desktop
-        let exit_r = [w - 128.0, 49.0, w - 22.0, 71.0];
+        let exit_r = [ox + w - 132.0, 39.0, ox + w - 28.0, 61.0];
         c.round(
             exit_r,
             8.0,
@@ -1374,7 +1420,7 @@ impl State {
         if self.today_events.is_empty() {
             c.text_weighted(
                 crate::locale::tr("No events scheduled today", "Hôm nay chưa có sự kiện nào"),
-                [26.0, 74.0, w - 24.0, 102.0],
+                [ox + 32.0, 64.0, ox + w - 28.0, 92.0],
                 11.0,
                 400,
                 muted,
@@ -1382,10 +1428,10 @@ impl State {
             );
         } else {
             for (i, ev) in self.today_events.iter().take(2).enumerate() {
-                let ey = 72.0 + i as f32 * 18.0;
+                let ey = 62.0 + i as f32 * 18.0;
                 c.text_weighted(
-                    &format!("• {}", clip_text(ev, 40)),
-                    [26.0, ey, w - 24.0, ey + 17.0],
+                    &format!("• {}", clip_text(ev, 38)),
+                    [ox + 32.0, ey, ox + w - 28.0, ey + 17.0],
                     11.0,
                     500,
                     ink,
@@ -1394,9 +1440,8 @@ impl State {
             }
         }
 
-        // Master Volume Control Bar
-        let vy = h - 46.0;
-        let mute_r = [16.0, vy, 46.0, vy + 30.0];
+        let vy = h - 60.0;
+        let mute_r = [ox + 22.0, vy, ox + 52.0, vy + 30.0];
         c.round(
             mute_r,
             9.0,
@@ -1407,11 +1452,11 @@ impl State {
         );
         let vb = if self.vol_muted { icons::svg_volume_mute } else { icons::svg_volume };
         icons::draw_icon(if self.vol_muted { "di_vm3" } else { "di_v3" }, icon_px, ink, vb, |img| {
-            c.image(img, [23.0, vy + 7.0, 39.0, vy + 23.0]);
+            c.image(img, [ox + 29.0, vy + 7.0, ox + 45.0, vy + 23.0]);
         });
         self.hits.push((Hit::MuteToggle, mute_r));
 
-        let vol_r = [54.0, vy + 4.0, w - 58.0, vy + 26.0];
+        let vol_r = [ox + 60.0, vy + 4.0, ox + w - 62.0, vy + 26.0];
         let vcy = (vol_r[1] + vol_r[3]) * 0.5;
         c.round([vol_r[0], vcy - 3.5, vol_r[2], vcy + 3.5], 3.5, rgb(255, 255, 255), 36, false, false);
         let vw = (vol_r[2] - vol_r[0]) * if self.vol_muted { 0.0 } else { self.vol_level.clamp(0.0, 1.0) };
@@ -1421,7 +1466,17 @@ impl State {
         self.hits.push((Hit::VolumeBar, vol_r));
 
         let pct = format!("{}%", if self.vol_muted { 0 } else { (self.vol_level * 100.0).round() as i32 });
-        c.text_weighted(&pct, [w - 52.0, vy, w - 16.0, vy + 30.0], 11.5, 600, ink, 2);
+        c.text_weighted(&pct, [ox + w - 58.0, vy, ox + w - 22.0, vy + 30.0], 11.5, 600, ink, 2);
+    }
+
+    fn cycle_tab(&mut self, dir: i32) {
+        let order = [Tab::Media, Tab::Shelf, Tab::Focus, Tab::Quick];
+        let idx = order.iter().position(|&t| t == self.tab).unwrap_or(0) as i32;
+        let next = order[((idx + dir).rem_euclid(order.len() as i32)) as usize];
+        self.tab = next;
+        if next == Tab::Quick {
+            self.today_events = read_today_calendar_events(&self.root);
+        }
     }
 
     fn hit_test(&self, px: i32, py: i32) -> Option<(Hit, [f32; 4])> {
@@ -1450,6 +1505,8 @@ impl State {
                 self.tab = Tab::Quick;
                 self.today_events = read_today_calendar_events(&self.root);
             }
+            Hit::PagePrev => self.cycle_tab(-1),
+            Hit::PageNext => self.cycle_tab(1),
             Hit::Collapse => self.set_expanded(false),
             Hit::Prev => {
                 if let Some(smtc) = &self.smtc {
@@ -1655,6 +1712,40 @@ unsafe extern "system" fn wnd_proc(
     }
     let cell = &*ptr;
     match msg {
+        WM_NCHITTEST => {
+            if let Ok(s) = cell.try_borrow() {
+                if s.dodged && !s.expanded {
+                    return HTTRANSPARENT as isize;
+                }
+                let mut pt = POINT {
+                    x: (lparam & 0xffff) as i16 as i32,
+                    y: ((lparam >> 16) & 0xffff) as i16 as i32,
+                };
+                ScreenToClient(hwnd, &mut pt);
+                let mut rc: RECT = zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let canvas_w = (rc.right as f32 / s.dpi).max(CANVAS_W);
+                let (nw, nh) = s.current_size_dip();
+                let ox = (canvas_w - nw) * 0.5;
+                let cx = pt.x as f32 / s.dpi;
+                let cy = pt.y as f32 / s.dpi;
+                if cx >= ox - 6.0 && cx <= ox + nw + 6.0 && cy >= 0.0 && cy <= nh + 2.0 {
+                    return HTCLIENT as isize;
+                }
+                return HTTRANSPARENT as isize;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) as i16) as i32;
+            if let Ok(mut s) = cell.try_borrow_mut() {
+                if s.expanded && delta != 0 {
+                    s.cycle_tab(if delta > 0 { -1 } else { 1 });
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
+            0
+        }
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             let t0 = Instant::now();
@@ -1796,6 +1887,117 @@ unsafe extern "system" fn wnd_proc(
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+/// Renders a razor-sharp MacBook-style seamless top-edge OLED black notch with concave
+/// outward-flaring top ears and deep rounded bottom corners directly into premultiplied BGRA.
+#[allow(clippy::too_many_arguments)]
+fn paint_notch_shape(
+    pixels: &mut [u8],
+    pw: usize,
+    ph: usize,
+    dpi: f32,
+    cx_dip: f32,
+    nw_dip: f32,
+    nh_dip: f32,
+    ear_r_dip: f32,
+    bot_r_dip: f32,
+    hover_rim: bool,
+) {
+    let cx = cx_dip * dpi;
+    let half_w = (nw_dip * 0.5) * dpi;
+    let x0 = cx - half_w;
+    let x1 = cx + half_w;
+    let nh = nh_dip * dpi;
+    let ear_r = (ear_r_dip * dpi).max(0.0);
+    let bot_r = (bot_r_dip * dpi).min(half_w).min(nh * 0.5).max(1.0);
+
+    let y_max = ((nh + 2.0).ceil() as usize).min(ph);
+    let x_min = ((x0 - ear_r - 2.0).floor().max(0.0) as usize).min(pw);
+    let x_max = ((x1 + ear_r + 2.0).ceil() as usize).min(pw);
+    let rim_v: u8 = if hover_rim { 52 } else { 22 };
+
+    for py in 0..y_max {
+        let y = py as f32 + 0.5;
+        let row = py * pw * 4;
+        for px in x_min..x_max {
+            let x = px as f32 + 0.5;
+            let mut cov = 0.0f32;
+            let mut edge_dist = 10.0f32;
+
+            if x >= x0 && x <= x1 {
+                if y <= nh - bot_r {
+                    cov = 1.0;
+                    edge_dist = (x - x0).min(x1 - x);
+                } else {
+                    let dx = if x < x0 + bot_r {
+                        (x0 + bot_r) - x
+                    } else if x > x1 - bot_r {
+                        x - (x1 - bot_r)
+                    } else {
+                        0.0
+                    };
+                    let dy = y - (nh - bot_r);
+                    let d = (dx * dx + dy * dy).sqrt();
+                    let signed = bot_r - d;
+                    cov = (signed + 0.5).clamp(0.0, 1.0);
+                    edge_dist = signed.max(0.0);
+                }
+            } else if ear_r > 0.5 && y <= ear_r {
+                if x < x0 && x >= x0 - ear_r {
+                    let dx = x - (x0 - ear_r);
+                    let dy = y - ear_r;
+                    let d = (dx * dx + dy * dy).sqrt();
+                    let signed = d - ear_r;
+                    cov = (signed + 0.5).clamp(0.0, 1.0);
+                    edge_dist = signed.max(0.0);
+                } else if x > x1 && x <= x1 + ear_r {
+                    let dx = x - (x1 + ear_r);
+                    let dy = y - ear_r;
+                    let d = (dx * dx + dy * dy).sqrt();
+                    let signed = d - ear_r;
+                    cov = (signed + 0.5).clamp(0.0, 1.0);
+                    edge_dist = signed.max(0.0);
+                }
+            }
+
+            if cov > 0.001 {
+                let a = (cov * 255.0).round() as u8;
+                // Pure OLED black interior with ultra-subtle 1px rim sheen along the bottom/sides
+                let sheen = if y > 2.0 && edge_dist < 1.25 {
+                    ((rim_v as f32) * cov).round() as u8
+                } else {
+                    0
+                };
+                let idx = row + px * 4;
+                pixels[idx] = sheen;
+                pixels[idx + 1] = sheen;
+                pixels[idx + 2] = sheen;
+                pixels[idx + 3] = a;
+            }
+        }
+    }
+}
+
+fn format_island_datetime() -> String {
+    let mut st: SYSTEMTIME = unsafe { zeroed() };
+    unsafe { GetLocalTime(&mut st) };
+    let wdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let months = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let wd = wdays.get(st.wDayOfWeek as usize).copied().unwrap_or("Mon");
+    let mo = months
+        .get(st.wMonth.saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or("Jan");
+    let (h12, ampm) = match st.wHour {
+        0 => (12, "AM"),
+        1..=11 => (st.wHour, "AM"),
+        12 => (12, "PM"),
+        h => (h - 12, "PM"),
+    };
+    format!("{} {} {}  {:02}:{:02} {}", wd, st.wDay, mo, h12, st.wMinute, ampm)
 }
 
 fn format_island_clock() -> String {

@@ -1,22 +1,22 @@
-# Hồ sơ nộp Microsoft Store — Lumina Desktop Widgets 0.2.5 + add-on Lumina Pro
+# Hồ sơ nộp Microsoft Store — Lumina Desktop Widgets 1.0.0 + 3 gói add-on Lumina Pro
 
 Ngày cập nhật: 2026-11-26 · Nhà phát hành: MTD Studio · Store ID app: `9N1538015F2P`
 
 Tài liệu gồm 4 phần copy-paste trực tiếp vào Microsoft Partner Center:
-(A) Kết quả audit kỹ thuật v0.2.5, (B) Hồ sơ ứng dụng chính, (C) Hồ sơ add-on `lumina_pro`, (D) Checklist trước khi bấm Submit.
+(A) Kết quả audit kỹ thuật v1.0.0, (B) Hồ sơ ứng dụng chính, (C) Hồ sơ 3 gói add-on Lumina Pro, (D) Checklist trước khi bấm Submit.
 
 ---
 
-## A. Kết quả audit v0.2.5 (2026-11-26)
+## A. Kết quả audit v1.0.0 (2026-11-26)
 
 | Hạng mục | Kết quả |
 |---|---|
-| `cargo test --locked` (native-dock) | **331 đạt, 0 lỗi** |
+| `cargo test --locked` (native-dock) | **332 đạt, 0 lỗi** |
 | `node scripts/check-safe.mjs` | **Đạt** (không có PowerShell helper, không `SetWindowsHookEx`, không inject input) |
-| `node --test scripts/test-package-msix.mjs` | **Đạt** (manifest `0.2.5.0`, đầy đủ assets scale-200/400, staging & MSIX hợp lệ) |
-| Gói MSIX nộp Store (sạch, chưa ký) | `native-dock/target/LuminaDesktopWidgets-0.2.5-x64.msix` (`--features store`, không chứa mã tự cập nhật GitHub, khóa Pro qua `lumina_pro`) |
-| Gói MSIX Sideload test cục bộ | `native-dock/target/LuminaDesktopWidgets-0.2.5-x64-sideload-pro.msix` (chỉ dùng để test cục bộ, **KHÔNG** nộp file này lên Partner Center) |
-| Identity / Manifest | `MTDStudio.LuminaDesktopWidgets`, Version `0.2.5.0`, x64, Publisher `CN=F6CFEAEE-C755-4C7E-BDC5-FD89DA169656` |
+| `node --test scripts/test-package-msix.mjs` | **Đạt** (manifest `1.0.0.0`, đầy đủ assets scale-200/400, staging & MSIX hợp lệ) |
+| Gói MSIX nộp Store (sạch, chưa ký) | `native-dock/target/LuminaDesktopWidgets-1.0.0-x64.msix` (`--features store`, không chứa mã tự cập nhật GitHub, hỗ trợ 3 gói Pro) |
+| Gói MSIX Sideload test cục bộ | `native-dock/target/LuminaDesktopWidgets-1.0.0-x64-sideload-pro.msix` (chỉ dùng để test cục bộ, **KHÔNG** nộp file này lên Partner Center) |
+| Identity / Manifest | `MTDStudio.LuminaDesktopWidgets`, Version `1.0.0.0`, x64, Publisher `CN=F6CFEAEE-C755-4C7E-BDC5-FD89DA169656` |
 | Capabilities | `runFullTrust` (xem giải trình B5) và `location` (chỉ dùng cho Weather khi người dùng chủ động bấm "Use my location") |
 | Cổng tính năng bản Store | `cfg!(feature = "store")` loại bỏ hoàn toàn `update.rs`; giao diện hiện `"Updates are managed by Microsoft Store"`. `store_pro.rs` dùng `StoreContext` với token `lumina_pro` |
 
@@ -109,13 +109,20 @@ Tài liệu gồm 4 phần copy-paste trực tiếp vào Microsoft Partner Cente
 
 ---
 
-## C. Hồ sơ add-on Lumina Pro (`lumina_pro`)
-- **Product type:** Durable (mua một lần, sở hữu vĩnh viễn)
-- **Internal Product ID:** `lumina_pro`
-- **English Description:**
-  > Unlock Desktop Mode (Top Menu Bar, Dynamic Island, 120Hz single-row glass Dock with Auto-hide & Intelli-hide, macOS-style Notification Banners, and 2×2 glass desktop widgets), saved personal layouts, automatic monitor layout switching, and three Pro clock faces (Studio Analog, Neon Flip, Minimal Digital). One-time purchase for Lumina Desktop Widgets.
+## C. Hồ sơ 3 gói add-on Lumina Pro (Partner Center)
+
+Cả 3 add-on đều mở khóa trọn bộ **Lumina Pro** (`store_pro.rs` tự động kiểm tra quyền sở hữu trên cả 3 token):
+
+| Add-on | Loại trên Partner Center | Product ID (Offer Token) | Giá đề xuất (USD) | Ghi chú khuyến mãi / Trial |
+|---|---|---|---|---|
+| **Lumina Pro Monthly** | **Subscription** (1 tháng) | `lumina_pro_monthly` | **$2.99 / tháng** | Bật **Free trial 3 ngày hoặc 7 ngày** trực tiếp trên Partner Center |
+| **Lumina Pro Yearly** | **Subscription** (1 năm) | `lumina_pro_yearly` | **$10.99 / năm** | ~`$0.92/tháng` (**tiết kiệm 69%** so với gói tháng) |
+| **Lumina Pro Lifetime** | **Durable** (mua 1 lần, vĩnh viễn) | `lumina_pro` | **$15.99** (trọn đời) | Có thể chạy **Sale ra mắt Early Bird $6.99 hoặc $9.99** trong 1–3 tháng đầu |
+
+- **English Description (dùng chung, tùy chỉnh câu cuối theo gói):**
+  > Unlock Desktop Mode (Top Menu Bar, Dynamic Island, 120Hz single-row glass Dock with Auto-hide & Intelli-hide, macOS-style Notification Banners, and 2×2 glass desktop widgets), saved personal layouts, automatic monitor layout switching, and three Pro clock faces (Studio Analog, Neon Flip, Minimal Digital).
 - **Vietnamese Description:**
-  > Mở khóa Chế độ Desktop (Thanh Menu trên cùng, Dynamic Island, Dock kính 1 hàng 120Hz hỗ trợ Tự ẩn & Tự ẩn thông minh, Banner thông báo kiểu macOS và cụm 4 widget kính 2×2), lưu bố cục cá nhân, tự đổi bố cục theo màn hình và ba mặt đồng hồ Pro (Studio Analog, Neon Flip, Minimal Digital). Mua một lần duy nhất cho Lumina Desktop Widgets.
+  > Mở khóa Chế độ Desktop (Thanh Menu trên cùng, Dynamic Island, Dock kính 1 hàng 120Hz hỗ trợ Tự ẩn & Tự ẩn thông minh, Banner thông báo kiểu macOS và cụm 4 widget kính 2×2), lưu bố cục cá nhân, tự đổi bố cục theo màn hình và ba mặt đồng hồ Pro (Studio Analog, Neon Flip, Minimal Digital).
 
 ---
 

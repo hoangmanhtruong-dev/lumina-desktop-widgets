@@ -68,6 +68,8 @@ mod id {
     pub const DM_DOCK_MAG_STRENGTH: u32 = 51;
     pub const DM_TEST_NOTIF: u32 = 52;
     pub const DM_RESET_LAYOUT: u32 = 53;
+    pub const BUY_PRO_MONTHLY: u32 = 54;
+    pub const BUY_PRO_YEARLY: u32 = 55;
     /// `PERSONAL_LAYOUT_BASE + n` switches to the n-th saved personal layout.
     pub const PERSONAL_LAYOUT_BASE: u32 = 100;
     pub const UPGRADE_PRO: u32 = 999;
@@ -286,10 +288,10 @@ impl Host {
                 badge: Some("PRO".into()),
                 ..page(
                     "desktop-mode",
-                    tr("Desktop Mode", "Chế độ Desktop"),
+                    tr("Mac-Style Mode", "Giao diện kiểu Mac"),
                     tr(
-                        "Menu bar, Dynamic Island, glass Dock & desktop widgets.",
-                        "Thanh menu, Dynamic Island, Dock 1 hàng & cụm widget kính.",
+                        "Seamless Dynamic Island notch, Menu Bar, 120Hz glass Dock & widgets.",
+                        "Tai thỏ Dynamic Island, Menu Bar, Dock kính 120Hz & cụm 4 widget.",
                     ),
                     PageIcon::DesktopMode,
                     self.desktop_mode_rows(),
@@ -535,37 +537,26 @@ impl Host {
         if !crate::desktop_mode::config::has_pro_access() {
             rows.push(Row::highlight_note(
                 tr(
-                    "★ Lumina Pro — Transform Windows with a top Menu Bar, Dynamic Island, single-row glass Dock, optional Taskbar hiding and 4 square desktop widgets.",
-                    "★ Lumina Pro — Biến màn hình Windows với Thanh Menu trên cùng, Dynamic Island, Dock kính 1 hàng, tùy chọn ẩn Taskbar và cụm 4 widget vuông.",
+                    "★ Mac-Style Mode (Lumina Pro) — Start with a 3–7 day Free Trial on Monthly, Save 69% Yearly, or unlock Lifetime forever.",
+                    "★ Giao diện kiểu Mac (Lumina Pro) — Dùng thử miễn phí 3–7 ngày ở gói Tháng, Tiết kiệm 69% ở gói Năm, hoặc mua Trọn đời.",
                 ),
                 0x7c9cff,
             ));
+            rows.push(Row::section(tr("Included in Mac-Style Mode", "Có gì trong Giao diện kiểu Mac?")));
+            rows.push(Row::note(tr(
+                "• Seamless OLED Dynamic Island Notch — Live music controls, seek bar, File Shelf drag-and-drop tray, Pomodoro timer & Quick Hub.",
+                "• Tai thỏ Dynamic Island OLED liền mạch — Điều khiển nhạc & tua bài, Khay thả tệp File Shelf, hẹn giờ Pomodoro & Tiện ích nhanh.",
+            )));
+            rows.push(Row::note(tr(
+                "• Top Menu Bar & 120Hz Glass Dock — Active app menus, ultra-smooth Auto-hide & Intelli-hide, icon magnification & Recent Stacks.",
+                "• Thanh Menu Bar & Dock kính 120Hz — Menu theo app đang mở, Tự ẩn & Tự ẩn thông minh siêu mượt, phóng to icon & Ngăn xếp tệp gần đây.",
+            )));
+            rows.push(Row::note(tr(
+                "• macOS-Style Notification Banners, 2×2 Glass Widget Cluster, Optional Safe Taskbar Hiding, Saved Layouts & 3 Pro Clock Faces.",
+                "• Banner thông báo góc trên phải, Cụm 4 widget kính 2×2, Tùy chọn ẩn Taskbar có bảo vệ tự khôi phục, Lưu bố cục & 3 mặt đồng hồ Pro.",
+            )));
             if crate::license::is_msix_package() {
-                use crate::store_pro::Status;
-                if let Some(price) = self.store_pro.price() {
-                    rows.push(Row::accent_button(
-                        id::BUY_PRO,
-                        format!("{} · {price}", tr("Buy Lumina Pro", "Mua Lumina Pro")),
-                        0x7c9cff,
-                    ));
-                }
-                let status = match self.store_pro.status() {
-                    Status::Checking => tr("Checking Microsoft Store…", "Đang kiểm tra Microsoft Store…"),
-                    Status::Purchasing => tr("Waiting for Microsoft Store…", "Đang chờ Microsoft Store…"),
-                    Status::Unavailable => tr(
-                        "Microsoft Store could not confirm the add-on. Try again later.",
-                        "Microsoft Store chưa xác nhận được gói. Hãy thử lại sau.",
-                    ),
-                    Status::NotPurchased => tr("Purchase was not completed.", "Giao dịch chưa hoàn tất."),
-                    Status::Idle => "",
-                };
-                if !status.is_empty() {
-                    rows.push(Row::note(status));
-                }
-                rows.push(Row::button(
-                    id::RESTORE_PURCHASE,
-                    tr("Check or restore Lumina Pro", "Kiểm tra hoặc khôi phục Lumina Pro"),
-                ));
+                self.push_store_pro_offer_rows(&mut rows);
             } else {
                 rows.push(Row::accent_button(
                     id::UPGRADE_PRO,
@@ -580,10 +571,10 @@ impl Host {
         rows.push(Row::section(tr("Master control", "Điều khiển chính")));
         rows.push(Row::toggle(
             id::DM_ENABLED,
-            tr("Enable Desktop Mode", "Bật Chế độ Desktop"),
+            tr("Enable Mac-Style Mode", "Bật Giao diện kiểu Mac"),
             tr(
-                "Switch to the Menu Bar, Dynamic Island, glass Dock and 4-card widget cluster. Turning off restores your previous layout.",
-                "Chuyển sang thanh Menu Bar, Dynamic Island, Dock kính 1 hàng và cụm 4 widget. Tắt đi sẽ khôi phục bố cục cũ.",
+                "Switch to the Top Menu Bar, Dynamic Island Notch, 120Hz glass Dock and 4-card widget cluster. Turning off restores your previous layout.",
+                "Chuyển sang thanh Menu Bar, tai thỏ Dynamic Island, Dock kính 120Hz và cụm 4 widget. Tắt đi sẽ khôi phục bố cục cũ.",
             ),
             dm.enabled,
         ));
@@ -818,14 +809,63 @@ impl Host {
         ]);
         rows
     }
+    fn push_store_pro_offer_rows(&self, rows: &mut Vec<Row>) {
+        use crate::locale::tr;
+        use crate::store_pro::{Plan, Status};
+        if let Some(price) = self.store_pro.price_for(Plan::Monthly) {
+            rows.push(Row::button(
+                id::BUY_PRO_MONTHLY,
+                format!(
+                    "{} · {price}",
+                    tr("Lumina Pro Monthly (Free trial)", "Lumina Pro gói Tháng (Có dùng thử)")
+                ),
+            ));
+        }
+        if let Some(price) = self.store_pro.price_for(Plan::Yearly) {
+            rows.push(Row::accent_button(
+                id::BUY_PRO_YEARLY,
+                format!(
+                    "{} · {price}",
+                    tr("Lumina Pro Yearly (Save 69%)", "Lumina Pro gói Năm (Tiết kiệm 69%)")
+                ),
+                0x7c9cff,
+            ));
+        }
+        if let Some(price) = self.store_pro.price_for(Plan::Lifetime) {
+            rows.push(Row::accent_button(
+                id::BUY_PRO,
+                format!(
+                    "{} · {price}",
+                    tr("Lumina Pro Lifetime (One-time)", "Lumina Pro Trọn đời (Mua 1 lần)")
+                ),
+                0x22c55e,
+            ));
+        }
+        let status = match self.store_pro.status() {
+            Status::Checking => tr("Checking Microsoft Store…", "Đang kiểm tra Microsoft Store…"),
+            Status::Purchasing => tr("Waiting for Microsoft Store…", "Đang chờ Microsoft Store…"),
+            Status::Unavailable => tr(
+                "Microsoft Store could not confirm the add-on. Try again later.",
+                "Microsoft Store chưa xác nhận được gói. Hãy thử lại sau.",
+            ),
+            Status::NotPurchased => tr("Purchase was not completed.", "Giao dịch chưa hoàn tất."),
+            Status::Idle => "",
+        };
+        if !status.is_empty() {
+            rows.push(Row::note(status));
+        }
+        rows.push(Row::button(
+            id::RESTORE_PURCHASE,
+            tr("Check or restore purchase", "Kiểm tra hoặc khôi phục giao dịch"),
+        ));
+    }
     fn pro_rows(&self) -> Vec<Row> {
         use crate::locale::tr;
         let mut rows = vec![];
         if crate::license::is_msix_package() {
-            use crate::store_pro::Status;
             rows.push(Row::note(tr(
-                "Microsoft Store edition · All included features are free.",
-                "Bản Microsoft Store · Miễn phí mọi tính năng đi kèm.",
+                "Microsoft Store edition · All included widgets are free.",
+                "Bản Microsoft Store · Miễn phí mọi widget cơ bản đi kèm.",
             )));
             rows.push(Row::note(tr(
                 "Desktop Mode (Menu Bar, Dynamic Island, glass Dock & widgets), personal layouts, automatic monitor switching and three clock faces: Studio Analog, Neon Flip and Minimal Digital.",
@@ -836,24 +876,13 @@ impl Host {
                     "Owned · Desktop Mode, personal layouts, monitor switching and Pro clock faces are unlocked.",
                     "Đã sở hữu · Đã mở khóa Chế độ Desktop, bố cục cá nhân, tự đổi màn hình và mặt đồng hồ Pro.",
                 )));
-            } else if let Some(price) = self.store_pro.price() {
-                rows.push(Row::accent_button(
-                    id::BUY_PRO,
-                    format!("{} · {price}", tr("Buy Lumina Pro", "Mua Lumina Pro")),
-                    0x7c9cff,
+                rows.push(Row::button(
+                    id::RESTORE_PURCHASE,
+                    tr("Check or restore purchase", "Kiểm tra hoặc khôi phục giao dịch"),
                 ));
+            } else {
+                self.push_store_pro_offer_rows(&mut rows);
             }
-            let status = match self.store_pro.status() {
-                Status::Checking => tr("Checking Microsoft Store…", "Đang kiểm tra Microsoft Store…"),
-                Status::Purchasing => tr("Waiting for Microsoft Store…", "Đang chờ Microsoft Store…"),
-                Status::Unavailable => tr("Microsoft Store could not confirm the add-on. Try again later.", "Microsoft Store chưa xác nhận được gói. Hãy thử lại sau."),
-                Status::NotPurchased => tr("Purchase was not completed.", "Giao dịch chưa hoàn tất."),
-                Status::Idle => "",
-            };
-            if !status.is_empty() {
-                rows.push(Row::note(status));
-            }
-            rows.push(Row::button(id::RESTORE_PURCHASE, tr("Check or restore purchase", "Kiểm tra hoặc khôi phục giao dịch")));
         } else if crate::license::is_pro() {
             rows.push(Row::highlight_note(
                 tr(
@@ -1121,7 +1150,15 @@ impl Host {
                     }
                 }
                 (id::BUY_PRO, Value::Action) if !self.smoke => {
-                    self.store_pro.buy(self.ui.hwnd());
+                    self.store_pro.buy_plan(self.ui.hwnd(), crate::store_pro::Plan::Lifetime);
+                    self.update_rows();
+                }
+                (id::BUY_PRO_MONTHLY, Value::Action) if !self.smoke => {
+                    self.store_pro.buy_plan(self.ui.hwnd(), crate::store_pro::Plan::Monthly);
+                    self.update_rows();
+                }
+                (id::BUY_PRO_YEARLY, Value::Action) if !self.smoke => {
+                    self.store_pro.buy_plan(self.ui.hwnd(), crate::store_pro::Plan::Yearly);
                     self.update_rows();
                 }
                 (id::RESTORE_PURCHASE, Value::Action) if !self.smoke => {
