@@ -42,6 +42,32 @@ mod id {
     pub const SAVE_PERSONAL_LAYOUT: u32 = 25;
     pub const MONITOR_CONNECTED: u32 = 26;
     pub const MONITOR_DISCONNECTED: u32 = 27;
+    pub const DM_ENABLED: u32 = 28;
+    pub const DM_MENUBAR: u32 = 29;
+    pub const DM_ISLAND: u32 = 30;
+    pub const DM_DOCK: u32 = 31;
+    pub const DM_HIDE_TASKBAR: u32 = 32;
+    pub const DM_WIDGETS: u32 = 33;
+    pub const DM_WIDGET_CAL: u32 = 34;
+    pub const DM_WIDGET_CLOCK: u32 = 35;
+    pub const DM_WIDGET_BATTERY: u32 = 36;
+    pub const DM_WIDGET_SYSTEM: u32 = 37;
+    pub const DM_THEME: u32 = 38;
+    pub const DM_DOCK_MAG: u32 = 39;
+    pub const DM_DOCK_AUTOHIDE: u32 = 40;
+    pub const DM_DOCK_INTELLIHIDE: u32 = 41;
+    pub const DM_PICK_LOGO: u32 = 42;
+    pub const DM_RESET_LOGO: u32 = 43;
+    pub const DM_RESTORE_TASKBAR: u32 = 44;
+    pub const DM_HIDE_DESKTOP_ICONS: u32 = 45;
+    pub const DM_DOCK_RESERVE_SPACE: u32 = 46;
+    pub const DM_NOTIF_STYLE: u32 = 47;
+    pub const DM_SUPPRESS_WIN_TOAST: u32 = 48;
+    pub const DM_GRANT_NOTIF_ACCESS: u32 = 49;
+    pub const DM_DOCK_SIZE: u32 = 50;
+    pub const DM_DOCK_MAG_STRENGTH: u32 = 51;
+    pub const DM_TEST_NOTIF: u32 = 52;
+    pub const DM_RESET_LAYOUT: u32 = 53;
     /// `PERSONAL_LAYOUT_BASE + n` switches to the n-th saved personal layout.
     pub const PERSONAL_LAYOUT_BASE: u32 = 100;
     pub const UPGRADE_PRO: u32 = 999;
@@ -80,6 +106,10 @@ pub enum Action {
     UndoLayout,
     SavePersonalLayout,
     ApplyPersonalLayout(String),
+    UpdateDesktopMode(crate::desktop_mode::config::Config),
+    RestoreTaskbar,
+    RequestNotificationAccess,
+    TestDesktopNotification,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -191,6 +221,7 @@ pub struct Host {
     update_status: String,
     auto_apply_update: bool,
     store_pro: crate::store_pro::StorePro,
+    desktop_mode: crate::desktop_mode::config::Config,
 }
 impl Host {
     pub unsafe fn create(
@@ -226,6 +257,7 @@ impl Host {
             update_status: String::new(),
             auto_apply_update: false,
             store_pro: Default::default(),
+            desktop_mode: crate::desktop_mode::config::Config::load(root).unwrap_or_default(),
         };
         if !smoke {
             host.store_pro.refresh(false);
@@ -268,6 +300,19 @@ impl Host {
                 PageIcon::Layouts,
                 self.layout_rows(),
             ),
+            Page {
+                badge: Some("PRO".into()),
+                ..page(
+                    "desktop-mode",
+                    tr("Desktop Mode", "Chế độ Desktop"),
+                    tr(
+                        "Menu bar, Dynamic Island, glass Dock & desktop widgets.",
+                        "Thanh menu, Dynamic Island, Dock 1 hàng & cụm widget kính.",
+                    ),
+                    PageIcon::DesktopMode,
+                    self.desktop_mode_rows(),
+                )
+            },
             page(
                 "system",
                 tr("System", "Hệ thống"),
@@ -502,6 +547,228 @@ impl Host {
         }
         rows
     }
+    fn desktop_mode_rows(&self) -> Vec<Row> {
+        use crate::locale::tr;
+        let mut rows = vec![];
+        if !crate::desktop_mode::config::has_pro_access() {
+            rows.push(Row::highlight_note(
+                tr(
+                    "★ Lumina Pro — Transform Windows with a top Menu Bar, Dynamic Island, single-row glass Dock, optional Taskbar hiding and 4 square desktop widgets.",
+                    "★ Lumina Pro — Biến màn hình Windows với Thanh Menu trên cùng, Dynamic Island, Dock kính 1 hàng, tùy chọn ẩn Taskbar và cụm 4 widget vuông.",
+                ),
+                0x7c9cff,
+            ));
+            if crate::license::is_msix_package() {
+                if let Some(price) = self.store_pro.price() {
+                    rows.push(Row::accent_button(
+                        id::BUY_PRO,
+                        format!("{} · {price}", tr("Buy Lumina Pro", "Mua Lumina Pro")),
+                        0x7c9cff,
+                    ));
+                } else {
+                    rows.push(Row::button(
+                        id::RESTORE_PURCHASE,
+                        tr("Check or restore Lumina Pro", "Kiểm tra hoặc khôi phục Lumina Pro"),
+                    ));
+                }
+            } else {
+                rows.push(Row::accent_button(
+                    id::UPGRADE_PRO,
+                    format!("{} ({})", tr("Upgrade to Lumina Pro", "Nâng cấp Lumina Pro"), crate::license::PRO_PRICE),
+                    0x7c9cff,
+                ));
+            }
+            return rows;
+        }
+
+        let dm = &self.desktop_mode;
+        rows.push(Row::section(tr("Master control", "Điều khiển chính")));
+        rows.push(Row::toggle(
+            id::DM_ENABLED,
+            tr("Enable Desktop Mode", "Bật Chế độ Desktop"),
+            tr(
+                "Switch to the Menu Bar, Dynamic Island, glass Dock and 4-card widget cluster. Turning off restores your previous layout.",
+                "Chuyển sang thanh Menu Bar, Dynamic Island, Dock kính 1 hàng và cụm 4 widget. Tắt đi sẽ khôi phục bố cục cũ.",
+            ),
+            dm.enabled,
+        ));
+        rows.push(Row::choices(
+            id::DM_THEME,
+            tr("Theme", "Giao diện"),
+            dm.theme.key(),
+            vec![
+                settings_ui::Choice::new("dark", tr("Dark Glass", "Kính tối"), None),
+                settings_ui::Choice::new("light", tr("Light Glass", "Kính sáng"), None),
+                settings_ui::Choice::new("auto", tr("Follow Windows", "Theo Windows"), None),
+            ],
+        ));
+
+        rows.push(Row::section(tr("Shell components", "Thành phần giao diện")));
+        rows.push(Row::toggle(
+            id::DM_MENUBAR,
+            tr("Top Menu Bar", "Thanh Menu Bar trên cùng"),
+            tr(
+                "Active app menus, system controls, battery, Wi-Fi, search and clock.",
+                "Menu ứng dụng đang mở, điều khiển cửa sổ, pin, Wi-Fi, tìm kiếm và đồng hồ.",
+            ),
+            dm.menu_bar,
+        ));
+        rows.push(Row::toggle(
+            id::DM_ISLAND,
+            tr("Dynamic Island", "Dynamic Island"),
+            tr(
+                "Compact top pill with clock, SMTC music controls and quick Pomodoro timer.",
+                "Viên thuốc trên cùng hiển thị giờ, điều khiển nhạc SMTC và hẹn giờ nhanh.",
+            ),
+            dm.dynamic_island,
+        ));
+        rows.push(Row::toggle(
+            id::DM_DOCK,
+            tr("Single-row glass Dock", "Dock kính 1 hàng"),
+            tr(
+                "Bottom dock with Start, Explorer, running apps, Downloads and Recycle Bin.",
+                "Dock đáy màn hình gồm Start, Explorer, app đang chạy, Tải xuống và Thùng rác.",
+            ),
+            dm.glass_dock,
+        ));
+        let size_key = if dm.dock_icon_size <= 40.0 {
+            "small"
+        } else if dm.dock_icon_size >= 49.0 {
+            "large"
+        } else {
+            "medium"
+        };
+        rows.push(Row::choices(
+            id::DM_DOCK_SIZE,
+            tr("Dock icon size", "Kích thước icon thanh Dock"),
+            size_key,
+            vec![
+                settings_ui::Choice::new("small", tr("Small (38px)", "Nhỏ (38px)"), None),
+                settings_ui::Choice::new("medium", tr("Medium (44px)", "Vừa (44px)"), None),
+                settings_ui::Choice::new("large", tr("Large (52px)", "Lớn (52px)"), None),
+            ],
+        ));
+        let mag_key = if !dm.dock_magnification || dm.dock_mag_scale <= 0.02 {
+            "off"
+        } else if dm.dock_mag_scale <= 0.25 {
+            "subtle"
+        } else {
+            "macos"
+        };
+        rows.push(Row::choices(
+            id::DM_DOCK_MAG_STRENGTH,
+            tr("Hover magnification (120Hz)", "Độ phóng to khi rê chuột (120Hz)"),
+            mag_key,
+            vec![
+                settings_ui::Choice::new("off", tr("Off", "Tắt"), None),
+                settings_ui::Choice::new("subtle", tr("Subtle", "Nhẹ"), None),
+                settings_ui::Choice::new("macos", tr("macOS Standard", "Chuẩn macOS"), None),
+            ],
+        ));
+        rows.push(Row::toggle(
+            id::DM_DOCK_AUTOHIDE,
+            tr("Auto-hide Dock", "Tự ẩn Dock"),
+            tr("Slide the Dock down until you move the cursor to the bottom edge.", "Tự trượt ẩn Dock và hiện lại khi đưa chuột xuống mép dưới."),
+            dm.dock_auto_hide,
+        ));
+        rows.push(Row::toggle(
+            id::DM_DOCK_INTELLIHIDE,
+            tr("Intelli-hide Dock", "Tự ẩn thông minh (Intelli-hide)"),
+            tr("Hide the Dock automatically when a maximized or bottom window touches it.", "Tự trượt ẩn Dock khi cửa sổ phóng to chạm đáy; rê chuột xuống mép dưới để hiện."),
+            dm.dock_intelli_hide,
+        ));
+        rows.push(Row::toggle(
+            id::DM_DOCK_RESERVE_SPACE,
+            tr("Reserve bottom space (Never overlap apps)", "Chừa vùng trống đáy (không đè app)"),
+            tr("Register a bottom AppBar so maximized windows stop above the Dock.", "Đăng ký AppBar đáy để cửa sổ phóng to dừng phía trên Dock, không bao giờ bị che."),
+            dm.dock_reserve_space,
+        ));
+
+        rows.push(Row::section(tr("Windows Desktop & Taskbar", "Desktop & Taskbar Windows")));
+        rows.push(Row::toggle(
+            id::DM_HIDE_DESKTOP_ICONS,
+            tr("Hide Windows Desktop icons", "Ẩn icon ngoài Desktop Windows"),
+            tr(
+                "Clean wallpaper without duplicate shortcut icons (files are never modified; auto-restored on exit).",
+                "Giữ màn hình sạch không bị trùng icon shortcut (không xóa/sửa file nào; tự hiện lại khi tắt).",
+            ),
+            dm.hide_desktop_icons,
+        ));
+        rows.push(Row::toggle(
+            id::DM_HIDE_TASKBAR,
+            tr("Hide Windows Taskbar", "Ẩn Taskbar Windows"),
+            tr(
+                "Off by default. Protected by a lightweight recovery guard that restores the Taskbar automatically if Lumina stops.",
+                "Tắt mặc định. Có tiến trình canh gác tự động hiện lại Taskbar nếu Lumina thoát đột ngột.",
+            ),
+            dm.hide_taskbar,
+        ));
+        rows.push(Row::button(
+            id::DM_RESTORE_TASKBAR,
+            tr("Restore Taskbar & Desktop Icons now", "Khôi phục Taskbar & Icon Desktop ngay"),
+        ));
+
+        rows.push(Row::section(tr("Desktop widget cluster", "Cụm 4 widget kính góc phải")));
+        rows.push(Row::toggle(
+            id::DM_WIDGETS,
+            tr("Show 2×2 desktop widget cluster", "Hiển thị cụm 4 widget vuông 2×2"),
+            tr("Draggable glass cards on the top-right of your primary monitor.", "Các thẻ kính kéo di chuyển được ở góc phải trên màn hình chính."),
+            dm.widgets_enabled,
+        ));
+        if dm.widgets_enabled {
+            rows.push(Row::toggle(id::DM_WIDGET_CAL, tr("Calendar card", "Thẻ Lịch ngày"), "", dm.widget_calendar));
+            rows.push(Row::toggle(id::DM_WIDGET_CLOCK, tr("Analog Clock card", "Thẻ Đồng hồ kim"), "", dm.widget_clock));
+            rows.push(Row::toggle(id::DM_WIDGET_BATTERY, tr("Battery Ring card", "Thẻ Vòng tròn Pin"), "", dm.widget_battery));
+            rows.push(Row::toggle(id::DM_WIDGET_SYSTEM, tr("System CPU & RAM card", "Thẻ Hệ thống CPU & RAM"), "", dm.widget_system));
+        }
+
+        rows.push(Row::section(tr("Notifications (macOS Style)", "Thông báo kiểu macOS")));
+        rows.push(Row::choices(
+            id::DM_NOTIF_STYLE,
+            tr("Notification style", "Kiểu hiển thị thông báo"),
+            dm.notification_style.key(),
+            vec![
+                settings_ui::Choice::new("banner", tr("Top-Right Banner", "Banner góc trên phải"), None),
+                settings_ui::Choice::new("island", "Dynamic Island", None),
+                settings_ui::Choice::new("off", tr("Windows Default", "Mặc định Windows"), None),
+            ],
+        ));
+        rows.push(Row::toggle(
+            id::DM_SUPPRESS_WIN_TOAST,
+            tr("Hide duplicate Windows bottom-right popup", "Ẩn popup góc dưới phải của Windows"),
+            tr(
+                "Pair with Windows Do Not Disturb for a completely clean top-right / Dynamic Island alert experience.",
+                "Kết hợp bật Không làm phiền (Do Not Disturb) của Windows để không bị nhảy trùng góc dưới phải.",
+            ),
+            dm.suppress_windows_toast,
+        ));
+        rows.push(Row::button(
+            id::DM_TEST_NOTIF,
+            tr("Send Test macOS Notification Banner", "Gửi thông báo thử (macOS Banner)"),
+        ));
+        rows.push(Row::button(
+            id::DM_GRANT_NOTIF_ACCESS,
+            tr("Grant Notification Access & Open Windows Settings", "Cấp quyền đọc Thông báo & Mở Cài đặt Windows"),
+        ));
+        rows.push(Row::button(
+            id::DM_RESET_LAYOUT,
+            tr("Reset Dock Size & Widget Positions", "Đặt lại cỡ Dock & vị trí 4 Widget"),
+        ));
+
+        rows.push(Row::section(tr("Menu Bar logo", "Logo thanh Menu Bar")));
+        rows.push(Row::button(
+            id::DM_PICK_LOGO,
+            tr("Choose custom logo image…", "Chọn ảnh logo tùy chỉnh…"),
+        ));
+        if dm.custom_logo_path.is_some() {
+            rows.push(Row::button(
+                id::DM_RESET_LOGO,
+                tr("Reset to Lumina logo", "Khôi phục logo Lumina mặc định"),
+            ));
+        }
+
+        rows
+    }
     fn system_rows(&self) -> Vec<Row> {
         use crate::locale::tr;
         let mut rows = vec![Row::choices(
@@ -558,8 +825,8 @@ impl Host {
                 "Bản Microsoft Store · Miễn phí mọi tính năng đi kèm.",
             )));
             rows.push(Row::note(tr(
-                "Personal layouts, automatic monitor switching and three clock faces: Studio Analog, Neon Flip and Minimal Digital.",
-                "Bố cục cá nhân, tự đổi bố cục theo màn hình và ba mặt đồng hồ: Studio Analog, Neon Flip và Minimal Digital.",
+                "Desktop Mode (Menu Bar, Dynamic Island, glass Dock & widgets), personal layouts, automatic monitor switching and three clock faces: Studio Analog, Neon Flip and Minimal Digital.",
+                "Chế độ Desktop (Menu Bar, Dynamic Island, Dock kính & cụm widget), bố cục cá nhân, tự đổi bố cục theo màn hình và ba mặt đồng hồ: Studio Analog, Neon Flip và Minimal Digital.",
             )));
             if crate::store_pro::owned() {
                 rows.push(Row::note(tr("Owned · Select Pro faces in Clock settings.", "Đã sở hữu · Chọn mẫu Pro trong cài đặt đồng hồ.")));
@@ -709,6 +976,10 @@ impl Host {
     pub fn set_layout_undo(&mut self, available: bool) {
         self.layout_undo = available;
         self.error.clear();
+        self.update_rows();
+    }
+    pub fn set_desktop_mode_config(&mut self, cfg: crate::desktop_mode::config::Config) {
+        self.desktop_mode = cfg;
         self.update_rows();
     }
     pub fn monitor_rules(&self) -> Option<&crate::monitor_layouts::Rules> {
@@ -933,6 +1204,138 @@ impl Host {
                 (id::UPGRADE_PRO, Value::Action) => {
                     crate::license::open_store_purchase();
                 }
+                (id::DM_ENABLED, Value::Bool(v)) if crate::desktop_mode::config::has_pro_access() => {
+                    self.desktop_mode.enabled = v;
+                    actions.push(Action::UpdateDesktopMode(self.desktop_mode.clone()));
+                }
+                (id::DM_MENUBAR, Value::Bool(v)) if crate::desktop_mode::config::has_pro_access() => {
+                    self.desktop_mode.menu_bar = v;
+                    actions.push(Action::UpdateDesktopMode(self.desktop_mode.clone()));
+                }
+                (id::DM_ISLAND, Value::Bool(v)) if crate::desktop_mode::config::has_pro_access() => {
+                    self.desktop_mode.dynamic_island = v;
+                    actions.push(Action::UpdateDesktopMode(self.desktop_mode.clone()));
+                }
+                (id::DM_DOCK, Value::Bool(v)) if crate::desktop_mode::config::has_pro_access() => {
+                    self.desktop_mode.glass_dock = v;
+                    actions.push(Action::UpdateDesktopMode(self.desktop_mode.clone()));
+                }
+                (id::DM_HIDE_TASKBAR, Value::Bool(v)) if crate::desktop_mode::config::has_pro_access() => {
+                    self.desktop_mode.hide_taskbar = v;
+                    actions.push(Action::UpdateDesktopMode(self.desktop_mode.clone()));
+                }
+                (id::DM_WIDGETS, Value::Bool(v)) if crate::desktop_mode::config::has_pro_access() => {
+                    self.desktop_mode.widgets_enabled = v;
+                    actions.push(Action::UpdateDesktopMode(self.desktop_mode.clone()));
+                }
+                (id::DM_WIDGET_CAL, Value::Bool(v)) if crate::desktop_mode::config::has_pro_access() => {
+                    self.desktop_mode.widget_calendar = v;
+                    actions.push(Action::UpdateDesktopMode(self.desktop_mode.clone()));
+                }
+                (id::DM_WIDGET_CLOCK, Value::Bool(v)) if crate::desktop_mode::config::has_pro_access() => {
+                    self.desktop_mode.widget_clock = v;
+                    actions.push(Action::UpdateDesktopMode(self.desktop_mode.clone()));
+                }
+                (id::DM_WIDGET_BATTERY, Value::Bool(v)) if crate::desktop_mode::config::has_pro_access() => {
+                    self.desktop_mode.widget_battery = v;
+                    actions.push(Action::UpdateDesktopMode(self.desktop_mode.clone()));
+                }
+                (id::DM_WIDGET_SYSTEM, Value::Bool(v)) if crate::desktop_mode::config::has_pro_access() => {
+                    self.desktop_mode.widget_system = v;
+                    actions.push(Action::UpdateDesktopMode(self.desktop_mode.clone()));
+                }
+                (id::DM_THEME, Value::Choice(v)) if crate::desktop_mode::config::has_pro_access() => {
+                    self.desktop_mode.theme = crate::desktop_mode::config::ThemeMode::from_key(&v);
+                    actions.push(Action::UpdateDesktopMode(self.desktop_mode.clone()));
+                }
+                (id::DM_DOCK_MAG, Value::Bool(v)) if crate::desktop_mode::config::has_pro_access() => {
+                    self.desktop_mode.dock_magnification = v;
+                    actions.push(Action::UpdateDesktopMode(self.desktop_mode.clone()));
+                }
+                (id::DM_DOCK_SIZE, Value::Choice(v)) if crate::desktop_mode::config::has_pro_access() => {
+                    self.desktop_mode.dock_icon_size = match v.as_str() {
+                        "small" => 38.0,
+                        "large" => 52.0,
+                        _ => 44.0,
+                    };
+                    actions.push(Action::UpdateDesktopMode(self.desktop_mode.clone()));
+                }
+                (id::DM_DOCK_MAG_STRENGTH, Value::Choice(v)) if crate::desktop_mode::config::has_pro_access() => {
+                    match v.as_str() {
+                        "off" => {
+                            self.desktop_mode.dock_magnification = false;
+                            self.desktop_mode.dock_mag_scale = 0.0;
+                        }
+                        "subtle" => {
+                            self.desktop_mode.dock_magnification = true;
+                            self.desktop_mode.dock_mag_scale = 0.20;
+                        }
+                        _ => {
+                            self.desktop_mode.dock_magnification = true;
+                            self.desktop_mode.dock_mag_scale = 0.36;
+                        }
+                    }
+                    actions.push(Action::UpdateDesktopMode(self.desktop_mode.clone()));
+                }
+                (id::DM_TEST_NOTIF, Value::Action) if crate::desktop_mode::config::has_pro_access() => {
+                    actions.push(Action::TestDesktopNotification);
+                }
+                (id::DM_RESET_LAYOUT, Value::Action) if crate::desktop_mode::config::has_pro_access() => {
+                    self.desktop_mode.dock_icon_size = 44.0;
+                    self.desktop_mode.dock_mag_scale = 0.36;
+                    self.desktop_mode.dock_magnification = true;
+                    self.desktop_mode.widget_positions = [None, None, None, None];
+                    actions.push(Action::UpdateDesktopMode(self.desktop_mode.clone()));
+                }
+                (id::DM_DOCK_AUTOHIDE, Value::Bool(v)) if crate::desktop_mode::config::has_pro_access() => {
+                    self.desktop_mode.dock_auto_hide = v;
+                    actions.push(Action::UpdateDesktopMode(self.desktop_mode.clone()));
+                }
+                (id::DM_DOCK_INTELLIHIDE, Value::Bool(v)) if crate::desktop_mode::config::has_pro_access() => {
+                    self.desktop_mode.dock_intelli_hide = v;
+                    if v {
+                        self.desktop_mode.dock_reserve_space = false;
+                    }
+                    actions.push(Action::UpdateDesktopMode(self.desktop_mode.clone()));
+                }
+                (id::DM_DOCK_RESERVE_SPACE, Value::Bool(v)) if crate::desktop_mode::config::has_pro_access() => {
+                    self.desktop_mode.dock_reserve_space = v;
+                    if v {
+                        self.desktop_mode.dock_auto_hide = false;
+                        self.desktop_mode.dock_intelli_hide = false;
+                    }
+                    actions.push(Action::UpdateDesktopMode(self.desktop_mode.clone()));
+                }
+                (id::DM_HIDE_DESKTOP_ICONS, Value::Bool(v)) if crate::desktop_mode::config::has_pro_access() => {
+                    self.desktop_mode.hide_desktop_icons = v;
+                    actions.push(Action::UpdateDesktopMode(self.desktop_mode.clone()));
+                }
+                (id::DM_NOTIF_STYLE, Value::Choice(v)) if crate::desktop_mode::config::has_pro_access() => {
+                    self.desktop_mode.notification_style =
+                        crate::desktop_mode::config::NotificationStyle::from_key(&v);
+                    actions.push(Action::UpdateDesktopMode(self.desktop_mode.clone()));
+                }
+                (id::DM_SUPPRESS_WIN_TOAST, Value::Bool(v)) if crate::desktop_mode::config::has_pro_access() => {
+                    self.desktop_mode.suppress_windows_toast = v;
+                    actions.push(Action::UpdateDesktopMode(self.desktop_mode.clone()));
+                }
+                (id::DM_GRANT_NOTIF_ACCESS, Value::Action) if !self.smoke => {
+                    actions.push(Action::RequestNotificationAccess);
+                }
+                (id::DM_PICK_LOGO, Value::Action) if crate::desktop_mode::config::has_pro_access() && !self.smoke => {
+                    if let Some(path) = pick_logo_file(self.ui.hwnd()) {
+                        self.desktop_mode.custom_logo_path = Some(path);
+                        actions.push(Action::UpdateDesktopMode(self.desktop_mode.clone()));
+                    }
+                }
+                (id::DM_RESET_LOGO, Value::Action) if crate::desktop_mode::config::has_pro_access() => {
+                    self.desktop_mode.custom_logo_path = None;
+                    actions.push(Action::UpdateDesktopMode(self.desktop_mode.clone()));
+                }
+                (id::DM_RESTORE_TASKBAR, Value::Action) => {
+                    self.desktop_mode.hide_taskbar = false;
+                    actions.push(Action::RestoreTaskbar);
+                }
                 (id::CHECK_UPDATES, Value::Action) => self.start_update_check(),
                 (id::UPDATE_NOW, Value::Action) => actions.extend(self.trigger_update_now()),
                 (id::RESTART_UPDATE, Value::Action) if self.update_rx.is_none() && !self.smoke => {
@@ -1094,6 +1497,35 @@ impl Host {
         actions
     }
 }
+
+fn pick_logo_file(owner: HWND) -> Option<String> {
+    use std::mem::{size_of, zeroed};
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    unsafe {
+        let mut buf = [0u16; 1024];
+        let filter: Vec<u16> = "Images (*.png;*.ico;*.jpg;*.bmp)\0*.png;*.ico;*.jpg;*.bmp\0\0"
+            .encode_utf16()
+            .collect();
+        let mut ofn: OPENFILENAMEW = zeroed();
+        ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = owner;
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.lpstrFile = buf.as_mut_ptr();
+        ofn.nMaxFile = buf.len() as u32;
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+        if GetOpenFileNameW(&mut ofn) != 0 {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let path = String::from_utf16_lossy(&buf[..len]);
+            if !path.is_empty() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

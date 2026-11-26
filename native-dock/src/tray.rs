@@ -167,6 +167,7 @@ impl Tray {
         };
         for (id, label) in [
             (8, crate::locale::tr("General Settings / Widget Manager", "Cài đặt chung / Quản lý widget")),
+            (12, crate::locale::tr("Restore Taskbar & Desktop Icons", "Khôi phục Taskbar & Icon Desktop")),
             (11, update_label),
             (10, crate::locale::tr("Open Log", "Mở nhật ký")),
             (3, crate::locale::tr("Quit Lumina Desktop Widgets", "Thoát Lumina Desktop Widgets")),

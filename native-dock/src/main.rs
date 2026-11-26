@@ -6,6 +6,7 @@ mod color_picker;
 mod compositor;
 mod contrast;
 mod desktop_layer;
+pub mod desktop_mode;
 mod desktop_sync;
 mod fusion;
 mod general;
@@ -51,6 +52,9 @@ pub(crate) fn native_ui_test_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn main() {
+    if desktop_mode::taskbar::dispatch_guard() {
+        return;
+    }
     if update::dispatch() {
         return;
     }
@@ -58,6 +62,11 @@ fn main() {
         return;
     }
     logger::init(&model::root());
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        unsafe { desktop_mode::taskbar::restore_shell_and_workarea(&model::root()); }
+        prev_hook(info);
+    }));
     if let Err(error) = window::run() {
         logger::error("app", &error);
         eprintln!("{error}");

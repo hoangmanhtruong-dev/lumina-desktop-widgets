@@ -104,6 +104,7 @@ fn path(icon: PageIcon) -> &'static str {
         PageIcon::Widgets => "M3 3h7v7H3zM14 3h7v7h-7zM14 14h7v7h-7zM3 14h7v7H3z",
         PageIcon::Appearance => "M12 2.7 6.3 8.4a8 8 0 1 0 11.4 0z",
         PageIcon::Layouts => "M3 4h18v16H3zM9 4v16M9 12h12",
+        PageIcon::DesktopMode => "M3 5h18v12H3zM7 20h10M7 14h10",
         PageIcon::System => "M4 5h16v11H4zM8 20h8M12 16v4",
         PageIcon::Pro => "m12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z",
         PageIcon::Updates => "M20 11a8 8 0 0 0-14.8-4M4 3v4h4M4 13a8 8 0 0 0 14.8 4M20 21v-4h-4",

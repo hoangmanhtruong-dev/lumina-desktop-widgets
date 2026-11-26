@@ -7,7 +7,10 @@ use std::{
     mem::zeroed,
     path::{Path, PathBuf},
     ptr::{null_mut, NonNull},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        mpsc::{self, Receiver, Sender},
+        Arc, Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -93,6 +96,14 @@ pub enum SmtcCommand {
     Quit,
 }
 
+struct SharedHub {
+    cmd_tx: Sender<SmtcCommand>,
+    subscribers: Arc<Mutex<Vec<Sender<SmtcState>>>>,
+    last_state: Arc<Mutex<SmtcState>>,
+}
+
+static SHARED_SMTC: Mutex<Option<SharedHub>> = Mutex::new(None);
+
 pub struct SmtcClient {
     tx: Sender<SmtcCommand>,
     pub updates: Receiver<SmtcState>,
@@ -100,14 +111,39 @@ pub struct SmtcClient {
 
 impl SmtcClient {
     pub fn start(root: &Path) -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::channel();
         let (upd_tx, upd_rx) = mpsc::channel();
+        let mut guard = SHARED_SMTC.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hub) = guard.as_ref() {
+            if let Ok(mut subs) = hub.subscribers.lock() {
+                if let Ok(last) = hub.last_state.lock() {
+                    if last.has_session {
+                        let _ = upd_tx.send(last.clone());
+                    }
+                }
+                subs.push(upd_tx);
+                return Self {
+                    tx: hub.cmd_tx.clone(),
+                    updates: upd_rx,
+                };
+            }
+        }
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let subscribers = Arc::new(Mutex::new(vec![upd_tx]));
+        let last_state = Arc::new(Mutex::new(SmtcState::default()));
         let art_dir = root.join("config/native-music-player/art");
+        let subs_bg = subscribers.clone();
+        let last_bg = last_state.clone();
         let _ = thread::Builder::new()
             .name("lumen-smtc".into())
-            .spawn(move || worker_loop(art_dir, cmd_rx, upd_tx));
+            .spawn(move || worker_loop(art_dir, cmd_rx, subs_bg, last_bg));
+        let tx = cmd_tx.clone();
+        *guard = Some(SharedHub {
+            cmd_tx,
+            subscribers,
+            last_state,
+        });
         Self {
-            tx: cmd_tx,
+            tx,
             updates: upd_rx,
         }
     }
@@ -119,7 +155,7 @@ impl SmtcClient {
 
 impl Drop for SmtcClient {
     fn drop(&mut self) {
-        let _ = self.tx.send(SmtcCommand::Quit);
+        // Shared worker automatically exits when all subscriber channels disconnect.
     }
 }
 
@@ -739,7 +775,28 @@ unsafe fn run_command(session: &ComPtr, cmd: &SmtcCommand, timeline_start: i64) 
     }
 }
 
-fn worker_loop(art_dir: PathBuf, cmd_rx: Receiver<SmtcCommand>, upd_tx: Sender<SmtcState>) {
+fn broadcast_state(
+    subscribers: &Arc<Mutex<Vec<Sender<SmtcState>>>>,
+    last_state: &Arc<Mutex<SmtcState>>,
+    state: SmtcState,
+) -> bool {
+    if let Ok(mut last) = last_state.lock() {
+        *last = state.clone();
+    }
+    if let Ok(mut subs) = subscribers.lock() {
+        subs.retain(|tx| tx.send(state.clone()).is_ok());
+        !subs.is_empty()
+    } else {
+        false
+    }
+}
+
+fn worker_loop(
+    art_dir: PathBuf,
+    cmd_rx: Receiver<SmtcCommand>,
+    subscribers: Arc<Mutex<Vec<Sender<SmtcState>>>>,
+    last_state: Arc<Mutex<SmtcState>>,
+) {
     unsafe {
         let ro_ok = RoInitialize(1) >= 0; // RO_INIT_MULTITHREADED
         let mut manager = get_session_manager();
@@ -747,6 +804,7 @@ fn worker_loop(art_dir: PathBuf, cmd_rx: Receiver<SmtcCommand>, upd_tx: Sender<S
         let mut cached_art: Option<(String, String)> = None;
         let mut timeline_start = 0i64;
         let mut last_had_session = false;
+        let mut last_playing = false;
         let mut ran_cmd = false;
 
         'outer: loop {
@@ -775,15 +833,17 @@ fn worker_loop(art_dir: PathBuf, cmd_rx: Receiver<SmtcCommand>, upd_tx: Sender<S
                         &mut timeline_start,
                     ) {
                         last_had_session = true;
-                        if upd_tx.send(state).is_err() {
+                        last_playing = state.playing;
+                        if !broadcast_state(&subscribers, &last_state, state) {
                             break 'outer;
                         }
                     }
                 } else if last_had_session || ran_cmd {
                     last_had_session = false;
+                    last_playing = false;
                     cached_key.clear();
                     cached_art = None;
-                    if upd_tx.send(SmtcState::default()).is_err() {
+                    if !broadcast_state(&subscribers, &last_state, SmtcState::default()) {
                         break 'outer;
                     }
                 }
@@ -791,8 +851,15 @@ fn worker_loop(art_dir: PathBuf, cmd_rx: Receiver<SmtcCommand>, upd_tx: Sender<S
 
             let had_cmd = ran_cmd;
             ran_cmd = false;
+            let wait_ms = if had_cmd {
+                80
+            } else if last_playing {
+                450
+            } else {
+                1500
+            };
 
-            match cmd_rx.recv_timeout(Duration::from_millis(if had_cmd { 80 } else { 350 })) {
+            match cmd_rx.recv_timeout(Duration::from_millis(wait_ms)) {
                 Ok(SmtcCommand::Quit) => break 'outer,
                 Ok(cmd) => {
                     if let Some(mgr) = &manager {
@@ -807,6 +874,13 @@ fn worker_loop(art_dir: PathBuf, cmd_rx: Receiver<SmtcCommand>, upd_tx: Sender<S
             }
         }
 
+        if let Ok(mut guard) = SHARED_SMTC.lock() {
+            if let Some(hub) = guard.as_ref() {
+                if Arc::ptr_eq(&hub.subscribers, &subscribers) {
+                    *guard = None;
+                }
+            }
+        }
         drop(manager);
         if ro_ok {
             let _ = S_OK;

@@ -19,6 +19,9 @@ pub const OFFER: &str = "lumina_pro";
 static OWNED: AtomicBool = AtomicBool::new(false);
 
 pub fn owned() -> bool {
+    if cfg!(feature = "dev-pro") {
+        return true;
+    }
     OWNED.load(Ordering::Relaxed)
 }
 

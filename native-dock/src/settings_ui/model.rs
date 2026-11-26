@@ -175,6 +175,7 @@ pub enum PageIcon {
     Widgets,
     Appearance,
     Layouts,
+    DesktopMode,
     System,
     Pro,
     Updates,

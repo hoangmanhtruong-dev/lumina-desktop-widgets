@@ -187,6 +187,8 @@ struct App {
     glass: std::rc::Rc<RefCell<Glass>>,
     packages: crate::widget_packages::Registry,
     general: Option<crate::general::Host>,
+    desktop_mode: Option<crate::desktop_mode::DesktopModeHost>,
+    transient_launchpad: bool,
     layout_undo: Option<LayoutSnapshot>,
     monitor_layouts: Option<crate::monitor_layouts::Watcher>,
     started: std::time::Instant,
@@ -537,6 +539,209 @@ impl App {
         Ok(())
     }
 
+    unsafe fn ensure_desktop_mode(&mut self) -> &mut crate::desktop_mode::DesktopModeHost {
+        if self.desktop_mode.is_none() {
+            self.desktop_mode = Some(crate::desktop_mode::DesktopModeHost::new(
+                self.hwnd,
+                &self.root,
+                self.glass.clone(),
+                self.smoke,
+            ));
+        }
+        self.desktop_mode.as_mut().unwrap()
+    }
+
+    unsafe fn apply_desktop_mode_config(
+        &mut self,
+        mut next: crate::desktop_mode::config::Config,
+    ) -> Result<(), String> {
+        if !crate::desktop_mode::config::has_pro_access() {
+            return Err(crate::locale::tr(
+                "Desktop Mode requires Lumina Pro.",
+                "Chế độ Desktop cần Lumina Pro.",
+            )
+            .into());
+        }
+        let was_enabled = self
+            .desktop_mode
+            .as_ref()
+            .is_some_and(|dm| dm.config.enabled);
+
+        if next.enabled && !was_enabled {
+            // Capture current Lumina layout so turning Desktop Mode off restores everything cleanly.
+            if next.prior_snapshot.is_none() {
+                if let Ok(snap) = self.capture_personal_layout() {
+                    next.prior_snapshot = Some(snap);
+                }
+            }
+            // Hide legacy widgets & grid App Dock when entering Desktop Mode.
+            let ids = self.packages.ids();
+            for id in ids {
+                if id == "launcher" {
+                    ShowWindow(self.hwnd, SW_HIDE);
+                } else if let Some(h) = self.packages.host_mut(&id) {
+                    if h.visible() {
+                        h.hide();
+                    }
+                }
+            }
+        }
+
+        let restore_snap = if !next.enabled && was_enabled {
+            next.prior_snapshot.take()
+        } else {
+            None
+        };
+
+        let dm = self.ensure_desktop_mode();
+        dm.apply_config(next)?;
+        let saved_cfg = dm.config.clone();
+
+        if !saved_cfg.enabled && was_enabled {
+            if let Some(snap) = restore_snap {
+                let _ = self.switch_personal_layout(snap);
+            } else {
+                let _ = self.manage(crate::general::Action::Show("launcher".into()));
+            }
+        }
+
+        let vis = self.widget_visibility();
+        if let Some(host) = &mut self.general {
+            host.set_desktop_mode_config(saved_cfg);
+            host.set_visibility(vis);
+        }
+        Ok(())
+    }
+
+    unsafe fn toggle_desktop_widget(&mut self, id: &str, popover_top_right: bool) {
+        let open = self.packages.host(id).is_some_and(|h| h.visible());
+        let act = if open {
+            crate::general::Action::Hide(id.into())
+        } else {
+            crate::general::Action::Show(id.into())
+        };
+        let _ = self.manage(act);
+        if !open {
+            if let Some(h) = self.packages.host(id) {
+                let wh = h.hwnd();
+                let (mon, dpi) = crate::desktop_mode::taskbar::primary_monitor_rect();
+                let mut rc: RECT = zeroed();
+                if !wh.is_null() && GetWindowRect(wh, &mut rc) != 0 {
+                    let w = (rc.right - rc.left).max(200);
+                    let hh = (rc.bottom - rc.top).max(160);
+                    let menu_h = if self
+                        .desktop_mode
+                        .as_ref()
+                        .is_some_and(|dm| dm.config.menu_bar)
+                    {
+                        crate::desktop_mode::menubar::BAR_HEIGHT_DIP
+                    } else {
+                        0.0
+                    };
+                    if popover_top_right {
+                        // Anchor neatly right under the top-right Menu Bar like a macOS popover!
+                        let x = mon.right - w - (12.0 * dpi).round() as i32;
+                        let y = mon.top + ((menu_h + 8.0) * dpi).round() as i32;
+                        SetWindowPos(wh, HWND_TOPMOST, x, y, w, hh, SWP_NOSIZE);
+                        SetForegroundWindow(wh);
+                    } else {
+                        // Place co-existing desktop widget cleanly below the 2x2 cluster if it would overlap!
+                        let cluster_left = mon.right - (364.0 * dpi).round() as i32;
+                        let cluster_bottom = mon.top + (396.0 * dpi).round() as i32;
+                        if rc.right > cluster_left && rc.top < cluster_bottom {
+                            let x = (mon.right - w - (24.0 * dpi).round() as i32).max(mon.left + 16);
+                            let y = (cluster_bottom + (12.0 * dpi).round() as i32)
+                                .min((mon.bottom - hh - (84.0 * dpi).round() as i32).max(mon.top + 40));
+                            SetWindowPos(wh, null_mut(), x, y, w, hh, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe fn handle_desktop_mode_action(&mut self, action: crate::desktop_mode::DesktopAction) {
+        use crate::desktop_mode::DesktopAction::*;
+        match action {
+            OpenSettings => self.show_general(),
+            OpenSearch => {
+                self.transient_launchpad = true;
+                let (mon, _) = crate::desktop_mode::taskbar::primary_monitor_rect();
+                let mut rc: RECT = zeroed();
+                if GetWindowRect(self.hwnd, &mut rc) != 0 {
+                    let w = (rc.right - rc.left).max(420);
+                    let h = (rc.bottom - rc.top).max(320);
+                    let cx = mon.left + ((mon.right - mon.left) - w) / 2;
+                    let cy = mon.top + ((mon.bottom - mon.top) - h) / 2;
+                    SetWindowPos(self.hwnd, HWND_TOPMOST, cx, cy, w, h, SWP_NOSIZE);
+                }
+                let _ = self.manage(crate::general::Action::Show("launcher".into()));
+                SetForegroundWindow(self.hwnd);
+                if !self.edit.is_null() {
+                    SetFocus(self.edit);
+                }
+            }
+            ToggleControlCenter => self.toggle_desktop_widget("controls", true),
+            ToggleCalendar => self.toggle_desktop_widget("calendar", true),
+            ToggleBattery => self.toggle_desktop_widget("battery", false),
+            ToggleNotificationCenter => {
+                if let Some(dm) = &mut self.desktop_mode {
+                    dm.toggle_notification_center();
+                }
+            }
+            ToggleLuminaWidget(id) => self.toggle_desktop_widget(&id, false),
+            ToggleIsland => {
+                let mut cfg = self.ensure_desktop_mode().config.clone();
+                cfg.dynamic_island = !cfg.dynamic_island;
+                let _ = self.apply_desktop_mode_config(cfg);
+            }
+            ToggleDock => {
+                let mut cfg = self.ensure_desktop_mode().config.clone();
+                cfg.glass_dock = !cfg.glass_dock;
+                let _ = self.apply_desktop_mode_config(cfg);
+            }
+            ToggleWidgets => {
+                let mut cfg = self.ensure_desktop_mode().config.clone();
+                cfg.widgets_enabled = !cfg.widgets_enabled;
+                let _ = self.apply_desktop_mode_config(cfg);
+            }
+            CycleTheme => {
+                let dm = self.ensure_desktop_mode();
+                dm.cycle_theme();
+                let cfg = dm.config.clone();
+                if let Some(host) = &mut self.general {
+                    host.set_desktop_mode_config(cfg);
+                }
+            }
+            RestoreTaskbar => {
+                let _ = self.manage(crate::general::Action::RestoreTaskbar);
+            }
+            PeekTaskbar => {
+                if let Some(dm) = &mut self.desktop_mode {
+                    dm.toggle_taskbar_peek();
+                }
+            }
+            ToggleDesktopIcons => {
+                let mut cfg = self.ensure_desktop_mode().config.clone();
+                cfg.hide_desktop_icons = !cfg.hide_desktop_icons;
+                let _ = self.apply_desktop_mode_config(cfg);
+            }
+            TestNotification => {
+                if let Some(dm) = &mut self.desktop_mode {
+                    dm.send_test_notification();
+                }
+            }
+            DisableDesktopMode => {
+                let mut cfg = self.ensure_desktop_mode().config.clone();
+                cfg.enabled = false;
+                let _ = self.apply_desktop_mode_config(cfg);
+            }
+            QuitApp => {
+                PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+    }
+
     unsafe fn manage(&mut self, action: crate::general::Action) -> Result<(), String> {
         use crate::general::Action::*;
         match &action {
@@ -562,6 +767,31 @@ impl App {
                 if let Some(host) = &self.general {
                     let snapshot = host.personal_layout(name)?;
                     self.switch_personal_layout(snapshot)?;
+                }
+            }
+            UpdateDesktopMode(next) => {
+                self.apply_desktop_mode_config(next.clone())?;
+            }
+            RestoreTaskbar => {
+                if let Some(dm) = &mut self.desktop_mode {
+                    dm.restore_taskbar();
+                    let cfg = dm.config.clone();
+                    if let Some(host) = &mut self.general {
+                        host.set_desktop_mode_config(cfg);
+                    }
+                } else {
+                    crate::desktop_mode::taskbar::restore_shell_now();
+                }
+            }
+            RequestNotificationAccess => {
+                if let Some(dm) = &self.desktop_mode {
+                    dm.request_notification_access();
+                }
+                crate::desktop_mode::menubar::open_uri("ms-settings:notifications");
+            }
+            TestDesktopNotification => {
+                if let Some(dm) = &mut self.desktop_mode {
+                    dm.send_test_notification();
                 }
             }
             RefreshGlass => {
@@ -2591,14 +2821,28 @@ unsafe extern "system" fn wndproc(
             if let Some(tray) = &app.tray {
                 tray.add();
             }
+            if let Some(dm) = &mut app.desktop_mode {
+                dm.on_taskbar_created();
+            }
             0
         }
         message if message == WM_APP + 31 => {
             app.show_clock();
             0
         }
+        WM_ACTIVATE => {
+            if (wparam & 0xffff) == WA_INACTIVE as usize && app.transient_launchpad {
+                app.transient_launchpad = false;
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
         message if message == WM_APP + 32 => {
             use crate::general::Action;
+            if wparam == 0 && app.desktop_mode.as_ref().is_some_and(|dm| dm.is_active()) {
+                app.show_general();
+                return 0;
+            }
             let widget = match wparam {
                 1 => "music",
                 2 => "notes",
@@ -2608,6 +2852,20 @@ unsafe extern "system" fn wndproc(
             };
             if let Err(error) = app.manage(Action::Show(widget.into())) {
                 app.status = error;
+            }
+            0
+        }
+        message if message == crate::desktop_mode::menubar::ACTION_MSG
+            || message == crate::desktop_mode::island::ACTION_MSG
+            || message == crate::desktop_mode::dock::ACTION_MSG =>
+        {
+            let actions = app
+                .desktop_mode
+                .as_mut()
+                .map(|dm| dm.take_actions())
+                .unwrap_or_default();
+            for action in actions {
+                app.handle_desktop_mode_action(action);
             }
             0
         }
@@ -2685,6 +2943,9 @@ unsafe extern "system" fn wndproc(
                     }
                 }
             }
+            if action == 12 {
+                let _ = app.manage(crate::general::Action::RestoreTaskbar);
+            }
             if action == 10 {
                 crate::logger::open_and_copy_log(hwnd, &app.root);
             }
@@ -2709,10 +2970,35 @@ unsafe extern "system" fn wndproc(
             SetBrushOrgEx(wparam as HDC, 0, 0, null_mut());
             app.search_brush as isize
         }
+        message if message == crate::desktop_mode::taskbar::SHELL_EVENT_MSG => {
+            if let Some(dm) = &mut app.desktop_mode {
+                dm.on_shell_event(wparam as u32, lparam as HWND);
+            }
+            0
+        }
+        0x02B1 /* WM_WTSSESSION_CHANGE */ => {
+            if wparam == 0x8 /* WTS_SESSION_UNLOCK */ {
+                if let Some(dm) = &mut app.desktop_mode {
+                    dm.on_session_resume();
+                }
+            }
+            0
+        }
+        0x0218 /* WM_POWERBROADCAST */ => {
+            if wparam == 0x12 /* PBT_APMRESUMEAUTOMATIC */ || wparam == 0x7 /* PBT_APMRESUMESUSPEND */ {
+                if let Some(dm) = &mut app.desktop_mode {
+                    dm.on_session_resume();
+                }
+            }
+            1
+        }
         WM_DISPLAYCHANGE => {
             app.background_key.clear();
             InvalidateRect(hwnd, null(), 0);
             app.sync_settings();
+            if let Some(dm) = &mut app.desktop_mode {
+                dm.on_display_change();
+            }
             0
         }
         WM_SETTINGCHANGE | WM_THEMECHANGED | 0x0320 => {
@@ -2910,6 +3196,9 @@ unsafe extern "system" fn wndproc(
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
             app.rebuild_style(hwnd);
+            if let Some(dm) = &mut app.desktop_mode {
+                dm.on_display_change();
+            }
             0
         }
         WM_ENTERSIZEMOVE => {
@@ -3307,13 +3596,26 @@ unsafe extern "system" fn wndproc(
             if !app.dock.floating && !app.inspect {
                 pin_to_desktop(hwnd);
             }
+            if let Some(dm) = &mut app.desktop_mode {
+                dm.tick_fullscreen();
+            }
             0
         }
         WM_TIMER if wparam == SMOKE_TIMER => {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
             0
         }
+        WM_ENDSESSION => {
+            if let Some(dm) = &mut app.desktop_mode {
+                dm.shutdown();
+            }
+            0
+        }
         WM_CLOSE => {
+            crate::desktop_mode::taskbar::unregister_session_notifications(hwnd);
+            if let Some(dm) = &mut app.desktop_mode {
+                dm.shutdown();
+            }
             app.tile_drag = None;
             if let Some(host) = &mut app.general {
                 host.hide();
@@ -3480,8 +3782,6 @@ pub fn run() -> Result<(), String> {
                     if !sent {
                         PostMessageW(existing, WM_APP + 32, 0, 0);
                     }
-                    ShowWindow(existing, SW_SHOWNORMAL);
-                    SetForegroundWindow(existing);
                     CloseHandle(mutex);
                     return Ok(());
                 }
@@ -3493,6 +3793,7 @@ pub fn run() -> Result<(), String> {
             );
             return Ok(());
         }
+        crate::desktop_mode::taskbar::recover_on_startup(&root);
         let instance = GetModuleHandleW(null());
         let class = wide("LumenNativeDockWindow");
         let wc = WNDCLASSW {
@@ -3557,6 +3858,8 @@ pub fn run() -> Result<(), String> {
             glass: std::rc::Rc::new(RefCell::new(Glass::new(dock.blur, dpi))),
             packages: crate::widget_packages::Registry::discover(&root),
             general: None,
+            desktop_mode: None,
+            transient_launchpad: false,
             layout_undo: None,
             monitor_layouts: None,
             root,
@@ -3638,6 +3941,7 @@ pub fn run() -> Result<(), String> {
             CloseHandle(mutex);
             return Err(std::io::Error::last_os_error().to_string());
         }
+        crate::desktop_mode::taskbar::register_session_notifications(hwnd);
         crate::fusion::init(app.borrow().glass.clone());
         ShowWindow(
             hwnd,
@@ -3657,6 +3961,17 @@ pub fn run() -> Result<(), String> {
         // A fresh layered window has no backing surface until its first upload.
         // Initialize it explicitly; later frames are driven by WM_PAINT/timers.
         app.borrow_mut().paint(hwnd);
+        {
+            let mut a = app.borrow_mut();
+            let dm = a.ensure_desktop_mode();
+            if dm.is_active() {
+                if let Err(err) = dm.sync_windows() {
+                    crate::logger::error("desktop-mode", err);
+                } else {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+        }
         crate::safe_println!(
             "native-dock-ready startup_ms={} items={} pid={} wallpaper_glass={}",
             app.borrow().started.elapsed().as_millis(),

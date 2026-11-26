@@ -1,6 +1,6 @@
 //! Native Control Center. Same UI thread/compositor/settings kit as the other packages.
 mod backend;
-mod live_audio;
+pub(crate) mod live_audio;
 mod media;
 mod media_card;
 mod brightness;
