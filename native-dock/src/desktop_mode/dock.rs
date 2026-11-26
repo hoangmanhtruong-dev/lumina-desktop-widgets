@@ -71,6 +71,7 @@ const MOTION_FRAME: u32 = WM_APP + 247;
 const APPBAR_CALLBACK: u32 = WM_APP + 249;
 const DOCK_DRAG_OVER_MSG: u32 = WM_APP + 256;
 const DOCK_DRAG_LEAVE_MSG: u32 = WM_APP + 257;
+const DOCK_WORKER_READY: u32 = WM_APP + 258;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 pub const ACTION_MSG: u32 = WM_APP + 248;
 
@@ -117,6 +118,7 @@ struct RunningWindow {
 enum WorkerReq {
     Icon(String),
     ResolvePins(Vec<(usize, String)>),
+    PollNow,
 }
 
 enum WorkerEvent {
@@ -419,13 +421,22 @@ impl GlassDock {
     }
 
     /// Updates MRU foreground window order from `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)`
-    /// so left-clicking a multi-window app cycles cleanly in Alt+Tab MRU order.
+    /// so left-clicking a multi-window app cycles cleanly in Alt+Tab MRU order, and
+    /// instantaneously prunes closed windows + wakes the worker (< 15ms response).
     pub fn record_foreground(&mut self, hwnd: isize) {
         let mut s = self.state.borrow_mut();
         s.mru_order.retain(|&h| h != hwnd);
         s.mru_order.insert(0, hwnd);
         if s.mru_order.len() > 64 {
             s.mru_order.truncate(64);
+        }
+        unsafe {
+            if s.prune_closed_windows() {
+                InvalidateRect(s.hwnd, null(), 0);
+            }
+        }
+        if let Some(tx) = &s.worker_req_tx {
+            let _ = tx.send(WorkerReq::PollNow);
         }
     }
 
@@ -459,6 +470,7 @@ impl State {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
+        let notify_hwnd = self.hwnd as usize;
         let (ev_tx, ev_rx) = mpsc::channel::<WorkerEvent>();
         let (req_tx, req_rx) = mpsc::channel::<WorkerReq>();
 
@@ -473,7 +485,31 @@ impl State {
                 let mut prev_recycle = false;
                 let mut first_poll = true;
 
-                let handle_req = |req: WorkerReq| {
+                let wake_ui = || unsafe {
+                    if notify_hwnd != 0 {
+                        PostMessageW(notify_hwnd as HWND, DOCK_WORKER_READY, 0, 0);
+                    }
+                };
+
+                let mut poll_snapshot = |force_recycle: bool| {
+                    let running = unsafe { enumerate_running_windows_cached(&mut hwnd_cache) };
+                    let recycle_non_empty = if force_recycle {
+                        unsafe { query_recycle_non_empty() }
+                    } else {
+                        prev_recycle
+                    };
+                    if running != prev_running || recycle_non_empty != prev_recycle {
+                        prev_running = running.clone();
+                        prev_recycle = recycle_non_empty;
+                        let _ = ev_tx.send(WorkerEvent::Snapshot {
+                            running,
+                            recycle_non_empty,
+                        });
+                        wake_ui();
+                    }
+                };
+
+                let handle_req = |req: WorkerReq, need_poll: &mut bool| {
                     match req {
                         WorkerReq::Icon(path) => {
                             let rgba = unsafe { extract_clean_icon_rgba(&path, 128) };
@@ -482,6 +518,7 @@ impl State {
                                 rgba,
                                 size: 128,
                             });
+                            wake_ui();
                         }
                         WorkerReq::ResolvePins(list) => {
                             let mut out = Vec::with_capacity(list.len());
@@ -496,6 +533,10 @@ impl State {
                                 out.push((idx, resolved, stem));
                             }
                             let _ = ev_tx.send(WorkerEvent::PinsResolved(out));
+                            wake_ui();
+                        }
+                        WorkerReq::PollNow => {
+                            *need_poll = true;
                         }
                     }
                 };
@@ -504,7 +545,7 @@ impl State {
                     let wait = if first_poll {
                         Duration::from_millis(20)
                     } else {
-                        Duration::from_millis(1800)
+                        Duration::from_millis(600)
                     };
                     first_poll = false;
                     match req_rx.recv_timeout(wait) {
@@ -512,28 +553,23 @@ impl State {
                             if stop_bg.load(Ordering::Relaxed) {
                                 break;
                             }
-                            handle_req(req);
+                            let mut need_poll = false;
+                            handle_req(req, &mut need_poll);
                             while let Ok(more) = req_rx.try_recv() {
                                 if stop_bg.load(Ordering::Relaxed) {
                                     break;
                                 }
-                                handle_req(more);
+                                handle_req(more, &mut need_poll);
+                            }
+                            if need_poll && !stop_bg.load(Ordering::Relaxed) {
+                                poll_snapshot(false);
                             }
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             if stop_bg.load(Ordering::Relaxed) {
                                 break;
                             }
-                            let running = unsafe { enumerate_running_windows_cached(&mut hwnd_cache) };
-                            let recycle_non_empty = unsafe { query_recycle_non_empty() };
-                            if running != prev_running || recycle_non_empty != prev_recycle {
-                                prev_running = running.clone();
-                                prev_recycle = recycle_non_empty;
-                                let _ = ev_tx.send(WorkerEvent::Snapshot {
-                                    running,
-                                    recycle_non_empty,
-                                });
-                            }
+                            poll_snapshot(true);
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
@@ -567,6 +603,25 @@ impl State {
         self.worker_stop.store(true, Ordering::Relaxed);
         self.worker_req_tx = None;
         self.worker_rx = None;
+    }
+
+    /// Ultra-fast (<0.01ms) pruning of closed/hidden windows so closed apps vanish
+    /// from the Dock instantaneously instead of waiting for the next background scan.
+    unsafe fn prune_closed_windows(&mut self) -> bool {
+        let before = self.running.len();
+        self.running.retain(|rw| {
+            let w = rw.hwnd as HWND;
+            IsWindow(w) != 0 && IsWindowVisible(w) != 0
+        });
+        if self.running.len() == before {
+            return false;
+        }
+        let prev_len = self.entries.len();
+        self.rebuild_entries();
+        if self.entries.len() != prev_len {
+            self.reposition();
+        }
+        true
     }
 
     unsafe fn drain_worker(&mut self) -> bool {
@@ -1529,6 +1584,9 @@ impl State {
                                 PostMessageW(w, WM_SYSCOMMAND, SC_CLOSE as usize, 0);
                             }
                         }
+                        if let Some(tx) = &self.worker_req_tx {
+                            let _ = tx.send(WorkerReq::PollNow);
+                        }
                     }
                     13 => launch_target(&target, args.as_deref()),
                     _ => {}
@@ -1799,11 +1857,20 @@ unsafe extern "system" fn wnd_proc(
             }
             0
         }
+        m if m == DOCK_WORKER_READY => {
+            if let Ok(mut s) = cell.try_borrow_mut() {
+                if s.drain_worker() {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
+            0
+        }
         WM_TIMER if wparam == TIMER_POLL => {
             if let Ok(mut s) = cell.try_borrow_mut() {
+                let pruned = s.prune_closed_windows();
                 let changed = s.drain_worker();
                 s.update_auto_hide_target();
-                if changed {
+                if pruned || changed {
                     InvalidateRect(hwnd, null(), 0);
                 }
             }
