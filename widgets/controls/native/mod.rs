@@ -5892,7 +5892,9 @@ mod tests {
                     s.hits.iter().any(|(a, _)| matches!(a, Action::Media(_, media_card::MediaHit::Switch))),
                     "{design}: two sessions offer a switch"
                 );
-                assert!(s.media_animating, "{design}: the equaliser keeps frames coming while playing");
+                if !State::reduced_motion() {
+                    assert!(s.media_animating, "{design}: the equaliser keeps frames coming while playing");
+                }
 
                 // Track change: the old title fades out instead of jumping.
                 let mut next = song.clone();
@@ -6321,17 +6323,20 @@ mod tests {
             // A keyboard volume key: the slider glides instead of jumping.
             s.apply_live_volume(60., false);
             assert_eq!(s.snapshot.volume, Some(60.), "target updates at once");
-            let first = s.shown_volume(false).unwrap();
-            assert!(first < 60., "drawn value starts from the old position, got {first}");
-            assert!(s.hover_clock.is_some(), "animation runs on the shared frame clock");
-            let mut samples = vec![first];
-            for _ in 0..12 {
-                std::thread::sleep(Duration::from_millis(12));
-                samples.push(s.shown_volume(false).unwrap());
+            // With Windows animations off (e.g. CI runners) the value snaps.
+            if !State::reduced_motion() {
+                let first = s.shown_volume(false).unwrap();
+                assert!(first < 60., "drawn value starts from the old position, got {first}");
+                assert!(s.hover_clock.is_some(), "animation runs on the shared frame clock");
+                let mut samples = vec![first];
+                for _ in 0..12 {
+                    std::thread::sleep(Duration::from_millis(12));
+                    samples.push(s.shown_volume(false).unwrap());
+                }
+                assert!(samples.windows(2).all(|w| w[1] >= w[0]), "monotonic glide: {samples:?}");
+                assert!(samples.iter().any(|v| *v > 21. && *v < 59.), "passes through in-between values");
+                std::thread::sleep(Duration::from_millis(60));
             }
-            assert!(samples.windows(2).all(|w| w[1] >= w[0]), "monotonic glide: {samples:?}");
-            assert!(samples.iter().any(|v| *v > 21. && *v < 59.), "passes through in-between values");
-            std::thread::sleep(Duration::from_millis(60));
             assert_eq!(s.shown_volume(false), Some(60.), "settles within ~120 ms");
 
             // Mute from Windows (e.g. the mute key).
