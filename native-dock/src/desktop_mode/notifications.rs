@@ -273,6 +273,10 @@ impl NotificationManager {
     }
 
     pub unsafe fn toggle_center(&mut self) {
+        self.toggle_center_at(false);
+    }
+
+    pub unsafe fn toggle_center_at(&mut self, anchor_left: bool) {
         if self.center.is_none() {
             self.center = CenterWindow::create(self.light, self.menu_bar).ok();
         }
@@ -281,7 +285,7 @@ impl NotificationManager {
                 c.hide();
             } else {
                 self.unread = 0;
-                c.show(&self.history, self.access);
+                c.show_at(&self.history, self.access, anchor_left);
             }
         }
     }
@@ -896,7 +900,6 @@ impl BannerWindow {
         if hwnd.is_null() {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        apply_dwm_acrylic_backdrop(hwnd);
         state.borrow_mut().hwnd = hwnd;
         Ok(Self { state, hwnd })
     }
@@ -1058,14 +1061,14 @@ impl BannerState {
         let Some(mut frame) = self
             .frame
             .take()
-            .filter(|b| b.matches_geometry(r.right, r.bottom, self.dpi, 0.0))
-            .or_else(|| Buffer::new(r.right, r.bottom, self.dpi, 0.0))
+            .filter(|b| b.width == r.right && b.height == r.bottom && b.dpi == self.dpi)
+            .or_else(|| Buffer::plain(r.right, r.bottom, self.dpi))
         else {
             return;
         };
 
         frame.pixels_mut().fill(0);
-        let _batch = render::AlphaBatch::new(frame.dc, self.dpi);
+        let batch = render::AlphaBatch::new(frame.dc, self.dpi);
         let c = Canvas::new(frame.dc, self.dpi);
 
         let fade = self.slide.clamp(0.0, 1.0);
@@ -1077,10 +1080,10 @@ impl BannerState {
             BANNER_PAD_LEFT + BANNER_CARD_W,
             BANNER_PAD_TOP + self.card_h,
         ];
-        let radius = 16.0;
+        let radius = 18.0;
 
-        // Soft multi-layer Drop Shadow
-        for (ex, dy, a) in [(5.0, 4.0, 16u8), (2.5, 2.0, 28u8)] {
+        // Soft macOS Sequoia multi-layer Drop Shadow (no DWM gray box!)
+        for (ex, dy, a) in [(6.0, 5.0, 14u8), (3.0, 2.5, 24u8), (1.0, 1.0, 34u8)] {
             c.round(
                 [card[0] - ex, card[1] - ex + dy, card[2] + ex, card[3] + ex + dy],
                 radius + ex,
@@ -1091,10 +1094,11 @@ impl BannerState {
             );
         }
 
-        // Frosted Glass tint: Dark rgba(28,28,32,0.72) / Light rgba(245,245,247,0.78)
-        let bg = if self.light { rgb(245, 245, 247) } else { rgb(28, 28, 32) };
-        let bg_alpha = if self.light { 200u8 } else { 188u8 };
+        // Authentic macOS Sequoia Liquid Glass surface
+        let bg = if self.light { rgb(248, 249, 252) } else { rgb(24, 27, 36) };
+        let bg_alpha = if self.light { 228u8 } else { 222u8 };
         c.round(card, radius, bg, a_scale(bg_alpha), false, false);
+        c.coating(card, radius);
 
         // 1px Inner Specular Border (top/left 0.18, bottom/right 0.08)
         let rim_col = if self.light { rgb(0, 0, 0) } else { rgb(255, 255, 255) };
@@ -1182,7 +1186,8 @@ impl BannerState {
         }
 
         drop(c);
-        frame.present_with_alpha(self.hwnd, true);
+        drop(batch);
+        frame.upload(self.hwnd);
         self.frame = Some(frame);
     }
 }
@@ -1415,7 +1420,7 @@ impl CenterWindow {
         }
     }
 
-    unsafe fn show(&mut self, items: &[NotifItem], access: AccessState) {
+    unsafe fn show_at(&mut self, items: &[NotifItem], access: AccessState, anchor_left: bool) {
         let mut s = self.state.borrow_mut();
         s.items = items.to_vec();
         s.access = access;
@@ -1426,7 +1431,11 @@ impl CenterWindow {
         let w = (CENTER_W * dpi).round() as i32;
         let h = (CENTER_H * dpi).round() as i32;
         let top_pad = if s.menu_bar { BAR_HEIGHT_DIP + 8.0 } else { 12.0 };
-        let x = mon.right - w - (12.0 * dpi).round() as i32;
+        let x = if anchor_left {
+            mon.left + (14.0 * dpi).round() as i32
+        } else {
+            mon.right - w - (14.0 * dpi).round() as i32
+        };
         let y = mon.top + (top_pad * dpi).round() as i32;
         SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
         ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -1479,29 +1488,27 @@ impl CenterState {
         let Some(mut frame) = self
             .frame
             .take()
-            .filter(|b| b.matches_geometry(r.right, r.bottom, self.dpi, radius))
-            .or_else(|| Buffer::new(r.right, r.bottom, self.dpi, radius))
+            .filter(|b| b.width == r.right && b.height == r.bottom && b.dpi == self.dpi)
+            .or_else(|| Buffer::plain(r.right, r.bottom, self.dpi))
         else {
             return;
         };
 
-        let bg = if self.light { rgb(244, 246, 252) } else { rgb(20, 24, 34) };
-        let brush = CreateSolidBrush(bg);
-        FillRect(frame.dc, &r, brush);
-        DeleteObject(brush);
-
-        let _batch = render::AlphaBatch::new(frame.dc, self.dpi);
-        frame.background_alpha_for(self.hwnd, if self.light { 242 } else { 238 });
+        frame.pixels_mut().fill(0);
+        let batch = render::AlphaBatch::new(frame.dc, self.dpi);
 
         self.hits.clear();
         let c = Canvas::new(frame.dc, self.dpi);
-        let pane = [0.5, 0.5, w - 0.5, h - 0.5];
-        c.round(pane, radius, bg, if self.light { 240 } else { 236 }, false, false);
+        let bg = if self.light { rgb(246, 248, 253) } else { rgb(22, 26, 36) };
+        let pane = [4.0, 4.0, w - 4.0, h - 4.0];
+        c.round([pane[0] - 2.0, pane[1], pane[2] + 2.0, pane[3] + 3.0], radius + 2.0, rgb(0, 0, 0), 34, false, false);
+        c.round(pane, radius, bg, if self.light { 236 } else { 228 }, false, false);
+        c.coating(pane, radius);
         c.stroke(
             pane,
             radius,
             if self.light { rgb(0, 0, 0) } else { rgb(255, 255, 255) },
-            if self.light { 34 } else { 54 },
+            if self.light { 28 } else { 52 },
             1.1,
         );
 
@@ -1509,22 +1516,48 @@ impl CenterState {
         let muted = if self.light { rgb(92, 100, 114) } else { rgb(164, 174, 192) };
         let accent = rgb(78, 124, 246);
 
-        // Header
+        // macOS Sequoia Today Date + Notification Center Header
+        let mut st: SYSTEMTIME = zeroed();
+        GetLocalTime(&mut st);
+        let today_label = if crate::locale::vietnamese() {
+            let wd = match st.wDayOfWeek {
+                0 => "Chủ Nhật",
+                1 => "Thứ Hai",
+                2 => "Thứ Ba",
+                3 => "Thứ Tư",
+                4 => "Thứ Năm",
+                5 => "Thứ Sáu",
+                _ => "Thứ Bảy",
+            };
+            format!("{wd}, {} Tháng {}", st.wDay, st.wMonth)
+        } else {
+            let wd = match st.wDayOfWeek {
+                0 => "Sunday",
+                1 => "Monday",
+                2 => "Tuesday",
+                3 => "Wednesday",
+                4 => "Thursday",
+                5 => "Friday",
+                _ => "Saturday",
+            };
+            format!("{wd}, {}/{}", st.wMonth, st.wDay)
+        };
+        c.text_weighted(&today_label, [18.0, 14.0, w - 110.0, 32.0], 11.0, 600, accent, 0);
         c.text_weighted(
-            crate::locale::tr("Notifications", "Thông báo"),
-            [16.0, 12.0, w - 110.0, 36.0],
-            14.5,
+            crate::locale::tr("Notification Center", "Trung tâm thông báo"),
+            [18.0, 30.0, w - 110.0, 52.0],
+            15.0,
             700,
             ink,
             0,
         );
         if !self.items.is_empty() {
-            let clr_r = [w - 96.0, 13.0, w - 14.0, 35.0];
+            let clr_r = [w - 98.0, 22.0, w - 16.0, 44.0];
             c.round(
                 clr_r,
-                8.0,
+                11.0,
                 if self.light { rgb(0, 0, 0) } else { rgb(255, 255, 255) },
-                if self.hover == Some(CenterHit::ClearAll) { 36 } else { 18 },
+                if self.hover == Some(CenterHit::ClearAll) { 38 } else { 20 },
                 false,
                 false,
             );
@@ -1533,9 +1566,9 @@ impl CenterState {
         }
 
         c.line(
-            &[(14.0, 44.0), (w - 14.0, 44.0)],
+            &[(18.0, 58.0), (w - 18.0, 58.0)],
             if self.light { rgb(0, 0, 0) } else { rgb(255, 255, 255) },
-            28,
+            26,
             1.0,
         );
 
@@ -1612,7 +1645,8 @@ impl CenterState {
         }
 
         drop(c);
-        frame.present(self.hwnd);
+        drop(batch);
+        frame.upload(self.hwnd);
         self.frame = Some(frame);
     }
 

@@ -1,5 +1,6 @@
 //! Last visible music session, loaded locally before the first widget frame.
-//! This is display state only: loading it never starts a browser or playback.
+//! Writes run asynchronously on the shared config-writer thread so the UI
+//! thread never touches disk while playing music.
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs};
@@ -11,6 +12,7 @@ pub(super) struct Snapshot {
     pub art_files: BTreeMap<String, String>,
     pub last_cover: Option<String>,
 }
+
 pub(super) const MAX_ART_FILES: usize = 10;
 
 pub(super) fn valid_file(file: &str) -> bool {
@@ -39,6 +41,7 @@ pub(super) fn prune_art_dir(art_dir: &Path, max_files: usize) {
         let _ = fs::remove_file(path);
     }
 }
+
 impl Snapshot {
     pub fn load(root: &Path) -> Option<Self> {
         let dir = root.join("config/native-music-player");
@@ -49,39 +52,7 @@ impl Snapshot {
             }
             serde_json::from_slice(&fs::read(file).ok()?).ok()?
         } else {
-            // Older versions cached images but not the URL/metadata manifest.
-            // Retain their most recent decodable artwork without inventing a
-            // title, artist, queue or playable track association.
-            let mut files: Vec<_> = fs::read_dir(dir.join("art"))
-                .ok()?
-                .filter_map(Result::ok)
-                .filter(|entry| valid_file(&entry.file_name().to_string_lossy()))
-                .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
-                .collect();
-            files.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-            let path = files.into_iter().take(20).map(|e| e.1).find(|path| {
-                image::ImageReader::open(path)
-                    .ok()
-                    .and_then(|r| r.with_guessed_format().ok())
-                    .and_then(|mut r| {
-                        let mut limits = image::Limits::default();
-                        limits.max_alloc = Some(32 * 1024 * 1024);
-                        r.limits(limits);
-                        r.decode().ok()
-                    })
-                    .is_some()
-            })?;
-            let name = path.file_name()?.to_str()?.to_owned();
-            let url = format!("cached:{name}");
-            Self {
-                version: 1,
-                playback: Playback {
-                    art: Some(url.clone()),
-                    ..Playback::default()
-                },
-                art_files: BTreeMap::from([(url.clone(), name)]),
-                last_cover: Some(url),
-            }
+            return None;
         };
         if result.version != 1 {
             return None;
@@ -122,48 +93,29 @@ impl Snapshot {
         result.playback.can_previous = false;
         result.playback.can_seek = false;
         result.playback.error = None;
-        prune_art_dir(&dir.join("art"), MAX_ART_FILES);
         Some(result)
     }
-    fn save(&self, root: &Path) -> Result<(), String> {
-        let dir = root.join("config/native-music-player");
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        prune_art_dir(&dir.join("art"), MAX_ART_FILES);
-        let file = dir.join("last-view.json");
-        let tmp = dir.join("last-view.json.tmp");
-        fs::write(&tmp, serde_json::to_vec(self).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-        unsafe {
-            use windows_sys::Win32::Storage::FileSystem::*;
-            if MoveFileExW(
-                wide(&tmp).as_ptr(),
-                wide(&file).as_ptr(),
-                MOVEFILE_REPLACE_EXISTING,
-            ) == 0
-            {
-                return Err(std::io::Error::last_os_error().to_string());
-            }
+
+    fn save_async(&self, root: &Path) {
+        let file = root.join("config/native-music-player/last-view.json");
+        if let Ok(bytes) = serde_json::to_vec(self) {
+            crate::model::write_config_async(file, bytes);
         }
-        Ok(())
     }
 }
+
 impl State {
     pub(super) fn accept_playback(&mut self, mut next: Playback) {
-        // No browser/loading navbar is unknown, not a logout. Preserve the
-        // confirmed account alongside cached art until a live check says otherwise.
         if !next.auth_known && !next.signed_in {
             next.signed_in = self.playback.signed_in;
         }
-        let account_changed = self.playback.signed_in != next.signed_in;
         self.playback.signed_in = next.signed_in;
-        if account_changed {
-            self.sync_settings();
-        }
+
         let seeking = self
             .last_seek
-            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(2500));
-        // Loading/disconnection must not erase the previous session's artwork
-        // or metadata. Transport capabilities always describe the live player.
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(2200));
+
+        // Disconnection must not erase the previous session's artwork or title.
         if !next.available && !self.playback.title.is_empty() {
             if seeking {
                 return;
@@ -175,20 +127,19 @@ impl State {
             self.playback.can_previous = false;
             return;
         }
+
         let same_track =
             next.video_id == self.playback.video_id && next.title == self.playback.title;
         if self.pressed == Some(Action::Seek) && same_track {
             next.position = self.playback.position;
         } else if seeking && same_track {
-            // Keep the seeked position while the player buffers/applies the seek,
-            // and release the hold as soon as the reported position catches up.
             if (next.position - self.playback.position).abs() > 2.5 {
                 next.position = self.playback.position;
             } else {
                 self.last_seek = None;
             }
         }
-        if seeking && next.video_id == self.playback.video_id {
+        if seeking && same_track {
             next.playing = next.playing || self.playback.playing;
             next.can_next = next.can_next || self.playback.can_next;
             next.can_previous = next.can_previous || self.playback.can_previous;
@@ -197,74 +148,10 @@ impl State {
         if next.art.as_ref().is_none_or(|a| a.is_empty()) {
             next.art = self.playback.art.clone();
         }
-        for track in &mut next.queue {
-            if track.thumb.is_empty() {
-                if let Some(old) = self
-                    .playback
-                    .queue
-                    .iter()
-                    .find(|t| t.video_id == track.video_id)
-                {
-                    track.thumb = old.thumb.clone();
-                }
-            }
-        }
-        if self.config.design == "coverflow"
-            && !self.playback.video_id.is_empty()
-            && !next.video_id.is_empty()
-            && self.playback.video_id != next.video_id
-        {
-            let old_id = &self.playback.video_id;
-            let new_id = &next.video_id;
-            let delta = next
-                .queue
-                .iter()
-                .position(|t| t.video_id == *old_id)
-                .and_then(|old_i| {
-                    next.queue
-                        .iter()
-                        .position(|t| t.video_id == *new_id)
-                        .map(|new_i| new_i as i32 - old_i as i32)
-                })
-                .or_else(|| {
-                    self.playback
-                        .queue
-                        .iter()
-                        .position(|t| t.video_id == *new_id)
-                        .and_then(|new_i| {
-                            self.playback
-                                .queue
-                                .iter()
-                                .position(|t| t.video_id == *old_id)
-                                .map(|old_i| new_i as i32 - old_i as i32)
-                        })
-                })
-                .unwrap_or(0)
-                .clamp(-3, 3);
-            // A recent Next/Previous press decides the direction: SMTC history
-            // appends unknown tracks at the end, which would read as "next".
-            let hint = self
-                .skip_hint
-                .take()
-                .filter(|(_, at)| at.elapsed() < std::time::Duration::from_millis(2500));
-            let delta = match hint {
-                Some((dir, _)) if delta.signum() != dir => dir,
-                _ => delta,
-            };
-            if delta != 0 {
-                let current_shift = self
-                    .coverflow_anim
-                    .filter(|a| !a.finished())
-                    .map_or(0., |a| a.remaining());
-                self.coverflow_anim = Some(coverflow::Transition {
-                    offset: (current_shift + delta as f32).clamp(-3., 3.),
-                    started: Instant::now(),
-                });
-            }
-        }
         self.playback = next;
         self.received = Instant::now();
     }
+
     pub(super) fn cover_image(&self, url: &str) -> Option<&Image> {
         self.images.get(url).or_else(|| {
             let is_current = url.is_empty() || Some(url) == self.playback.art.as_deref();
@@ -277,8 +164,20 @@ impl State {
             }
         })
     }
+
+    /// Persists the last visible track metadata asynchronously ONLY when the
+    /// track or cover changes (never on elapsed time ticks).
     pub(super) fn remember_view(&mut self) {
         if self.smoke || !self.playback.available || self.last_cover.is_none() {
+            return;
+        }
+        let key = format!(
+            "{}\u{1}{}\u{1}{}",
+            self.playback.title,
+            self.playback.artist,
+            self.last_cover.as_deref().unwrap_or("")
+        );
+        if key == self.session_signature {
             return;
         }
         let files: BTreeMap<_, _> = self
@@ -287,10 +186,9 @@ impl State {
             .filter(|(url, name)| {
                 valid_file(name)
                     && (self.last_cover.as_ref() == Some(*url)
-                        || self.playback.art.as_ref() == Some(*url)
-                        || self.playback.queue.iter().any(|t| t.thumb == url.as_str()))
+                        || self.playback.art.as_ref() == Some(*url))
             })
-            .take(128)
+            .take(16)
             .map(|(u, f)| (u.clone(), f.clone()))
             .collect();
         let mut playback = self.playback.clone();
@@ -307,14 +205,8 @@ impl State {
             art_files: files,
             last_cover: self.last_cover.clone(),
         };
-        if let Ok(signature) = serde_json::to_string(&snapshot) {
-            if signature != self.session_signature {
-                match snapshot.save(&self.root) {
-                    Ok(()) => self.session_signature = signature,
-                    Err(e) => eprintln!("native-music last-view: {e}"),
-                }
-            }
-        }
+        snapshot.save_async(&self.root);
+        self.session_signature = key;
     }
 }
 
@@ -323,7 +215,8 @@ mod tests {
     use super::*;
     #[test]
     fn last_session_restores_covers_but_never_live_transport_flags() {
-        let root = std::env::temp_dir().join(format!("lumen-music-session-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("lumen-music-session-{}", std::process::id()));
         let dir = root.join("config/native-music-player/art");
         fs::create_dir_all(&dir).unwrap();
         let name = format!("{}.img", "a".repeat(64));
@@ -343,7 +236,7 @@ mod tests {
             art_files: BTreeMap::from([("https://i.ytimg.com/art".into(), name)]),
             last_cover: Some("https://i.ytimg.com/art".into()),
         };
-        snapshot.save(&root).unwrap();
+        snapshot.save_async(&root);
         let restored = Snapshot::load(&root).unwrap();
         assert_eq!(restored.playback.title, "Previous song");
         assert!(restored.last_cover.is_some());

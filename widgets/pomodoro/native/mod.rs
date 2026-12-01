@@ -255,13 +255,26 @@ impl Host {
 
 impl State {
     unsafe fn open_settings(&mut self) {
-        let rows = crate::settings_ui::appearance_rows(
-            self.config.opacity,
-            &self.config.palette,
-            self.config.template,
-            crate::widget_templates::Preview::Timer,
-            crate::locale::tr("Split display", "Hiển thị tách đôi"),
-        );
+        use crate::locale::tr;
+        use crate::settings_ui::{Choice, Row};
+        let rows = vec![
+            Row::slider(1, tr("Opacity", "Độ đậm nền"), self.config.opacity, 0., 100., "%"),
+            Row::choices(2, tr("Palette", "Bảng màu"), &self.config.palette, crate::settings_ui::palette_choices()),
+            Row::templates(
+                3,
+                tr("Pomodoro style", "Mẫu Pomodoro"),
+                &self.config.design,
+                vec![
+                    Choice::new("standard", tr("Standard", "Tiêu chuẩn"), None),
+                    Choice::new("compact", tr("Compact", "Thu gọn"), None),
+                    Choice::new("chrono-ring", tr("Chrono Ring", "Vòng cung Focus"), None),
+                    Choice::new("flip-studio", tr("Flip Studio", "Thẻ lật 3D"), None),
+                    Choice::new("minimal-zen", tr("Minimal Zen", "Thiền tối giản"), None),
+                    Choice::new("bento-stats", tr("Productivity Bento", "Bảng năng suất"), None),
+                ],
+                crate::widget_templates::Preview::Timer,
+            ),
+        ];
         if let Some(settings) = &mut self.settings {
             settings.set_rows(rows);
             settings.show();
@@ -269,8 +282,8 @@ impl State {
         }
         match crate::settings_ui::Host::create(
             self.hwnd,
-            crate::locale::tr("Pomodoro settings", "Cài đặt Pomodoro"),
-            crate::locale::tr("Appearance", "Giao diện"),
+            tr("Pomodoro settings", "Cài đặt Pomodoro"),
+            tr("Appearance", "Giao diện"),
             self.glass.clone(),
             rows,
             SETTINGS_CHANGED,
@@ -293,12 +306,26 @@ impl State {
         }
         let mut backdrop_changed = false;
         for change in changes {
-            backdrop_changed |= crate::settings_ui::apply_appearance(
-                change,
-                &mut self.config.opacity,
-                &mut self.config.palette,
-                &mut self.config.template,
-            );
+            match (change.id, change.value) {
+                (1, crate::settings_ui::Value::Number(v)) => {
+                    self.config.opacity = v.clamp(0., 100.);
+                }
+                (2, crate::settings_ui::Value::Choice(v)) => {
+                    self.config.palette = v;
+                    backdrop_changed = true;
+                }
+                (3, crate::settings_ui::Value::Choice(v))
+                    if model::DESIGNS.contains(&v.as_str()) =>
+                {
+                    if crate::store_pro::template_available(
+                        crate::widget_templates::Preview::Timer,
+                        &v,
+                    ) {
+                        self.config.design = v;
+                    }
+                }
+                _ => {}
+            }
         }
         if backdrop_changed {
             self.key.clear();
@@ -421,7 +448,7 @@ impl State {
             frame.copy_from(self.background.as_ref().unwrap().dc);
         }
 
-        let _batch = render::AlphaBatch::new(frame.dc, self.dpi);
+        let batch = render::AlphaBatch::new(frame.dc, self.dpi);
         frame.background_alpha_for(self.hwnd, (self.config.opacity * 2.55).round() as u8);
 
         // Content
@@ -445,93 +472,166 @@ impl State {
                 self.pressed_header,
             );
         }
+        drop(batch);
 
         frame.present(self.hwnd);
         self.frame = Some(frame);
     }
 
     fn content_scale(&self, w: f32, h: f32) -> f32 {
-        self.config
-            .template
-            .scale(crate::geometry::widget_content_scale(w, h, CONTENT_WIDTH, CONTENT_BOTTOM))
+        let fit = crate::geometry::widget_content_scale(w, h, CONTENT_WIDTH, CONTENT_BOTTOM);
+        if self.config.design == "compact" {
+            fit.min(0.86)
+        } else {
+            fit
+        }
+    }
+
+    fn mode_accent(&self) -> u32 {
+        match self.mode {
+            TimerMode::Focus => 0x4444ef,      // BGR Coral Red
+            TimerMode::ShortBreak => 0x81b910, // BGR Emerald
+            TimerMode::LongBreak => 0xd4b606,  // BGR Cyan
+        }
     }
 
     fn paint_content(&self, c: &Canvas, w: f32) {
         let left = 16.;
         let right = w - 16.;
-        let mut y = crate::geometry::WIDGET_CONTENT_TOP;
+        let y0 = crate::geometry::WIDGET_CONTENT_TOP;
+        let mins = self.time_left_secs / 60;
+        let secs = self.time_left_secs % 60;
+        let time_str = format!("{:02}:{:02}", mins, secs);
+        let progress = if self.total_secs > 0 {
+            ((self.total_secs - self.time_left_secs) as f32 / self.total_secs as f32).clamp(0., 1.)
+        } else {
+            0.
+        };
+        let accent_col = self.mode_accent();
 
-        // 1. Mode Switcher Bar
+        // 1. Mode Switcher Bar (shared hit targets across all styles)
         let bar_w = right - left;
         let pill_w = (bar_w - 8.) / 3.0;
         let modes = [TimerMode::Focus, TimerMode::ShortBreak, TimerMode::LongBreak];
         for (i, &m) in modes.iter().enumerate() {
             let px = left + i as f32 * (pill_w + 4.);
-            let r = [px, y, px + pill_w, y + 24.];
+            let r = [px, y0, px + pill_w, y0 + 24.];
             let active = self.mode == m;
-            let bg_color = if active { 0xef4444 } else { 0x000000 };
-            let bg_alpha = if active { 220 } else { 35 };
-            c.round(r, 12., bg_color, bg_alpha, false, false);
-            let text_color = if active { 0xffffff } else { self.muted };
-            c.text(m.label(), [r[0], r[1] + 3., r[2], r[3]], 10., active, text_color, 1);
+            c.round(r, 12., if active { accent_col } else { self.ink }, if active { 225 } else { 24 }, false, false);
+            c.text(m.label(), [r[0], r[1] + 3., r[2], r[3]], 10., active, if active { 0xffffff } else { self.muted }, 1);
         }
-        y += 34.;
 
-        // 2. Large Digital Timer
-        let mins = self.time_left_secs / 60;
-        let secs = self.time_left_secs % 60;
-        let time_str = format!("{:02}:{:02}", mins, secs);
-        if self.config.template == crate::settings_ui::WidgetTemplate::Dashboard {
-            crate::widget_templates::clock_face(c, [left, y, right, y + 42.], "flip-light", mins as u16, secs as u16, None);
-        } else {
-            c.text(&time_str, [left, y, right, y + 42.], 34., true, self.ink, 1);
+        // 2. Style-specific Hero Body (y = 80 .. 138)
+        let y = y0 + 34.;
+        match self.config.design.as_str() {
+            "chrono-ring" => {
+                // Pro Style 1: Chrono Ring · Pro (Apple Watch / iOS Focus glowing arc + session dots)
+                let cx = w * 0.5;
+                let cy = y + 26.;
+                let rad = 32.;
+                c.round([cx - rad, cy - rad, cx + rad, cy + rad], rad, self.ink, 28, true, false);
+                // Segmented glowing progress ring
+                let segs = 36;
+                let lit = ((progress * segs as f32).round() as usize).max(if self.running { 2 } else { 0 });
+                for i in 0..lit.min(segs) {
+                    let a0 = -std::f32::consts::FRAC_PI_2 + i as f32 / segs as f32 * std::f32::consts::TAU;
+                    let a1 = -std::f32::consts::FRAC_PI_2 + (i + 1) as f32 / segs as f32 * std::f32::consts::TAU;
+                    c.line(
+                        &[
+                            (cx + a0.cos() * rad, cy + a0.sin() * rad),
+                            (cx + a1.cos() * rad, cy + a1.sin() * rad),
+                        ],
+                        accent_col,
+                        245,
+                        3.4,
+                    );
+                }
+                c.text_weighted(&time_str, [cx - 38., cy - 12., cx + 38., cy + 12.], 19., 700, self.ink, 1);
+                // 4 session beads on left/right
+                for d in 0..4u32 {
+                    let bx = cx - 64. + (if d < 2 { d as f32 * 11. } else { 112. + (d - 2) as f32 * 11. });
+                    let done = d < (self.config.completed_sessions % 4).max(if self.config.completed_sessions > 0 { 1 } else { 0 });
+                    c.round([bx, cy - 3.5, bx + 7., cy + 3.5], 3.5, if done { accent_col } else { self.ink }, if done { 235 } else { 38 }, false, false);
+                }
+            }
+            "flip-studio" => {
+                // Pro Style 2: Flip Studio · Pro (3D mechanical split-flap cards)
+                crate::widget_templates::clock_face(c, [left + 12., y + 2., right - 12., y + 48.], "ocean", mins as u16, secs as u16, None);
+                let pb = [left + 20., y + 52., right - 20., y + 57.];
+                c.round(pb, 2.5, self.ink, 32, false, false);
+                let fw = (pb[2] - pb[0]) * progress;
+                if fw > 2. {
+                    c.round([pb[0], pb[1], pb[0] + fw, pb[3]], 2.5, accent_col, 240, false, false);
+                }
+            }
+            "minimal-zen" => {
+                // Pro Style 3: Minimal Zen · Pro (Ultra-clean aesthetic giant numerals + breathing halo bar)
+                c.text_monospace(&time_str, [left, y, right, y + 44.], 36., false, self.ink, 1);
+                let bar_w = (right - left) * 0.72;
+                let bx0 = (w - bar_w) * 0.5;
+                c.round([bx0, y + 48., bx0 + bar_w, y + 51.], 1.5, self.ink, 30, false, false);
+                let fw = bar_w * progress.max(0.06);
+                c.round([bx0, y + 47.5, bx0 + fw, y + 51.5], 2.0, accent_col, 245, false, false);
+            }
+            "bento-stats" => {
+                // Pro Style 4: Productivity Bento · Pro (Timer card + Daily focus stats tile)
+                let mid = left + (right - left) * 0.62;
+                c.round([left, y, mid - 4., y + 54.], 12., self.ink, 22, false, false);
+                c.text_weighted(&time_str, [left + 4., y + 8., mid - 8., y + 36.], 24., 700, self.ink, 1);
+                let pb = [left + 10., y + 42., mid - 14., y + 47.];
+                c.round(pb, 2.5, self.ink, 34, false, false);
+                let fw = (pb[2] - pb[0]) * progress;
+                if fw > 2. {
+                    c.round([pb[0], pb[1], pb[0] + fw, pb[3]], 2.5, accent_col, 240, false, false);
+                }
+                c.round([mid + 4., y, right, y + 54.], 12., accent_col, 42, false, false);
+                let mins_today = self.config.completed_sessions * self.config.focus_duration_mins;
+                c.text_weighted(&format!("{}m", mins_today), [mid + 6., y + 8., right - 2., y + 30.], 16., 700, self.ink, 1);
+                c.text(
+                    &format!("{} {}", self.config.completed_sessions, crate::locale::tr("sessions", "phiên")),
+                    [mid + 6., y + 32., right - 2., y + 48.],
+                    9.5,
+                    false,
+                    self.muted,
+                    1,
+                );
+            }
+            _ => {
+                // Free Styles: Standard & Compact
+                c.text(&time_str, [left, y, right, y + 42.], 34., true, self.ink, 1);
+                let pb = [left + 20., y + 44., right - 20., y + 50.];
+                c.round(pb, 3., 0xffffff, 30, false, false);
+                let fill_w = (pb[2] - pb[0]) * progress;
+                if fill_w > 2. {
+                    c.round([pb[0], pb[1], pb[0] + fill_w, pb[3]], 3., accent_col, 240, false, false);
+                }
+            }
         }
-        y += 44.;
 
-        // 3. Progress bar
-        let pb = [left + 20., y, right - 20., y + 6.];
-        c.round(pb, 3., 0xffffff, 30, false, false);
-        let progress = if self.total_secs > 0 {
-            (self.total_secs - self.time_left_secs) as f32 / self.total_secs as f32
-        } else {
-            0.
-        };
-        let fill_w = (pb[2] - pb[0]) * progress.clamp(0., 1.);
-        if fill_w > 2. {
-            let accent_col = match self.mode {
-                TimerMode::Focus => 0xef4444,
-                TimerMode::ShortBreak => 0x10b981,
-                TimerMode::LongBreak => 0x06b6d4,
-            };
-            c.round([pb[0], pb[1], pb[0] + fill_w, pb[3]], 3., accent_col, 240, false, false);
-        }
-        y += 18.;
-
-        // 4. Interactive Control Buttons
+        // 3. Interactive Control Buttons (y = 142 .. 172)
+        let btn_y = y0 + 96.;
         let cx = w * 0.5;
-
-        // Reset Button (Left)
-        let reset_rect = [cx - 65., y, cx - 35., y + 30.];
-        c.round(reset_rect, 15., 0x000000, 40, false, false);
+        let reset_rect = [cx - 65., btn_y, cx - 35., btn_y + 30.];
+        c.round(reset_rect, 15., self.ink, 32, false, false);
         c.text("↺", [reset_rect[0], reset_rect[1] + 4., reset_rect[2], reset_rect[3]], 15., true, self.ink, 1);
 
-        // Play/Pause Button (Center)
-        let play_rect = [cx - 22., y - 2., cx + 22., y + 32.];
-        let play_col = if self.running { 0xef4444 } else { 0x22c55e };
-        c.round(play_rect, 17., play_col, 220, false, false);
+        let play_rect = [cx - 22., btn_y - 2., cx + 22., btn_y + 32.];
+        let play_col = if self.running { 0x4444ef } else { 0x5ec522 };
+        c.round(play_rect, 17., play_col, 232, false, false);
         let play_icon = if self.running { "❚❚" } else { "▶" };
         c.text(play_icon, [play_rect[0], play_rect[1] + 6., play_rect[2], play_rect[3]], 13., true, 0xffffff, 1);
 
-        // Skip Button (Right)
-        let skip_rect = [cx + 35., y, cx + 65., y + 30.];
-        c.round(skip_rect, 15., 0x000000, 40, false, false);
+        let skip_rect = [cx + 35., btn_y, cx + 65., btn_y + 30.];
+        c.round(skip_rect, 15., self.ink, 32, false, false);
         c.text("⏭", [skip_rect[0], skip_rect[1] + 4., skip_rect[2], skip_rect[3]], 13., true, self.ink, 1);
 
-        y += 38.;
-
-        // 5. Session badge
-        let badge_str = format!("🔥 {} sessions focused today", self.config.completed_sessions);
-        c.text(&badge_str, [left, y, right, y + 16.], 10., false, self.muted, 1);
+        // 4. Session badge
+        let badge_str = format!(
+            "🔥 {} {}",
+            self.config.completed_sessions,
+            crate::locale::tr("sessions focused today", "phiên tập trung hôm nay")
+        );
+        c.text(&badge_str, [left, btn_y + 36., right, btn_y + 52.], 10., false, self.muted, 1);
     }
 
     fn set_mode(&mut self, m: TimerMode) {
@@ -688,10 +788,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             0
         }
-        WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+        WM_DISPLAYCHANGE => {
             s.key.clear();
-            s.glass.borrow_mut().refresh();
+            s.glass.borrow_mut().refresh_async(hwnd, WALLPAPER_READY);
             InvalidateRect(hwnd, null(), 0);
+            0
+        }
+        WM_SETTINGCHANGE => {
+            // Ignore SPI_SETWORKAREA (0x002F) broadcasts when toggling Windows Taskbar!
+            if wp != SPI_SETWORKAREA as usize {
+                s.key.clear();
+                s.glass.borrow_mut().refresh_async(hwnd, WALLPAPER_READY);
+                InvalidateRect(hwnd, null(), 0);
+            }
             0
         }
         WM_NCHITTEST => {

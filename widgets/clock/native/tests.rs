@@ -372,8 +372,15 @@ fn settings_adapter_rejects_invalid_values_and_preserves_geometry_theme_and_shar
         }));
         assert!(s.apply_setting(Change {
             id: 10,
-            value: Value::Choice("neon".into())
+            value: Value::Choice("paper".into())
         }));
+        assert_eq!(
+            s.apply_setting(Change {
+                id: 10,
+                value: Value::Choice("neon".into())
+            }),
+            crate::store_pro::face_available("neon")
+        );
         assert!(s.apply_setting(Change {
             id: 11,
             value: Value::Choice("UTC".into())

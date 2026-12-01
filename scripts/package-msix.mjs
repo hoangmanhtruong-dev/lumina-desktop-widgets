@@ -144,7 +144,7 @@ export function stageMsix(root, stagingDir, options = {}) {
 export function packageMsix(options = {}) {
   const root = options.root || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
   const stagingDir = options.stagingDir || path.join(root, 'native-dock', 'target', 'msix-staging')
-  const outputMsix = options.output || path.join(root, 'native-dock', 'target', 'LuminaDesktopWidgets-1.0.0-x64.msix')
+  const outputMsix = options.output || path.join(root, 'native-dock', 'target', 'LuminaDesktopWidgets-1.0.4-x64.msix')
 
   console.log('=== Lumina Desktop Widgets MSIX Packaging Pipeline ===')
   console.log(`Root: ${root}`)

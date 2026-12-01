@@ -197,13 +197,36 @@ pub(crate) fn preview(c: &Canvas, [l, t, r, b]: [f32; 4], kind: Preview, key: &s
             }
         }
         Preview::Timer => {
-            panel(box_at(0.09, 0.07, 0.91, 0.22), accent);
-            if key == "dashboard" {
-                panel(box_at(0.1, 0.28, 0.48, 0.67), 0x1b202b);
-                panel(box_at(0.52, 0.28, 0.9, 0.67), 0x1b202b);
+            match key {
+                "chrono-ring" => {
+                    let (cx, cy) = ((l + r) * 0.5, t + h * 0.48);
+                    let rad = h.min(w) * 0.34;
+                    c.round([cx - rad, cy - rad, cx + rad, cy + rad], rad, 0x3b4458, 180, true, false);
+                    c.round([cx - rad, cy - rad, cx + rad, cy + rad], rad, accent, 255, true, false);
+                    c.text("25:00", [cx - rad, cy - 9., cx + rad, cy + 9.], 11., true, 0xffffff, 1);
+                }
+                "flip-studio" | "dashboard" => {
+                    panel(box_at(0.10, 0.22, 0.47, 0.72), 0x1b202b);
+                    panel(box_at(0.53, 0.22, 0.90, 0.72), 0x1b202b);
+                    c.text("25", box_at(0.10, 0.24, 0.47, 0.70), 17., true, 0xffffff, 1);
+                    c.text("00", box_at(0.53, 0.24, 0.90, 0.70), 17., true, accent, 1);
+                }
+                "minimal-zen" => {
+                    c.text("25:00", box_at(0.08, 0.20, 0.92, 0.68), 20., false, 0xffffff, 1);
+                    panel(box_at(0.20, 0.76, 0.80, 0.82), accent);
+                }
+                "bento-stats" => {
+                    panel(box_at(0.08, 0.18, 0.60, 0.76), 0x1f2533);
+                    panel(box_at(0.64, 0.18, 0.92, 0.76), 0x364a6d);
+                    c.text("25:00", box_at(0.08, 0.24, 0.60, 0.68), 13., true, 0xffffff, 1);
+                    c.text("75m", box_at(0.64, 0.30, 0.92, 0.64), 10., true, accent, 1);
+                }
+                _ => {
+                    panel(box_at(0.09, 0.07, 0.91, 0.22), accent);
+                    c.text("25:00", box_at(0.09, 0.23, 0.91, 0.71), if key == "compact" { 14. } else { 19. }, true, 0xffffff, 1);
+                    c.text("↺     ▶     ▸", box_at(0., 0.71, 1., 0.98), 11., true, accent, 1);
+                }
             }
-            c.text("25:00", box_at(0.09, 0.23, 0.91, 0.71), if key == "compact" { 14. } else { 19. }, true, 0xffffff, 1);
-            c.text("↺     ▶     ▸", box_at(0., 0.71, 1., 0.98), 11., true, accent, 1);
         }
         Preview::Weather => {
             c.text("☀ 27°", box_at(0.05, 0.02, 0.95, 0.54), if key == "compact" { 14. } else { 20. }, true, 0xffffff, 1);
@@ -242,14 +265,42 @@ pub(crate) fn preview(c: &Canvas, [l, t, r, b]: [f32; 4], kind: Preview, key: &s
             panel(box_at(0.25, 0.81, 0.75, 0.88), accent);
         }
         Preview::Music => {
-            let disc = matches!(key, "turntable" | "orbit" | "disc");
-            let size = h * 0.57;
-            let x = if key == "compact" { l + 8. } else { (l + r - size) / 2. };
-            if key == "coverflow" {
-                panel(box_at(0.14, 0.25, 0.86, 0.66), 0x495577);
+            match key {
+                "turntable" | "orbit" => {
+                    let size = h * 0.56;
+                    let x = (l + r - size) / 2.;
+                    c.round([x, t + 5., x + size, t + 5. + size], size / 2., 0x1b1e24, 255, false, false);
+                    c.round([x + size * 0.26, t + 5. + size * 0.26, x + size * 0.74, t + 5. + size * 0.74], size * 0.24, accent, 255, false, false);
+                    c.text("‹   ▶   ›", box_at(0., 0.68, 1., 0.99), 10., true, 0xffffff, 1);
+                }
+                "coverflow" => {
+                    panel(box_at(0.10, 0.22, 0.90, 0.62), 0x3b4764);
+                    let size = h * 0.52;
+                    let x = (l + r - size) / 2.;
+                    c.round([x, t + 6., x + size, t + 6. + size], 5., accent, 255, false, false);
+                    c.text("‹   ▶   ›", box_at(0., 0.68, 1., 0.99), 10., true, 0xffffff, 1);
+                }
+                "disc" => {
+                    let size = h * 0.48;
+                    c.round([l + 24., t + 9., l + 24. + size, t + 9. + size], size / 2., 0xdde3ed, 220, false, false);
+                    c.round([l + 10., t + 8., l + 10. + size, t + 8. + size], 5., accent, 255, false, false);
+                    c.text("‹   ▶   ›", box_at(0., 0.68, 1., 0.99), 10., true, 0xffffff, 1);
+                }
+                "compact" => {
+                    panel(box_at(0.06, 0.24, 0.94, 0.76), 0x242c3b);
+                    let size = h * 0.38;
+                    c.round([l + 8., t + (h - size) * 0.5, l + 8. + size, t + (h + size) * 0.5], 4., accent, 255, false, false);
+                    c.text("‹  ▶  ›", box_at(0.38, 0.28, 0.92, 0.72), 10., true, 0xffffff, 1);
+                }
+                _ => {
+                    let size = h * 0.44;
+                    c.round([l + 7., t + 7., l + 7. + size, t + 7. + size], 5., accent, 255, false, false);
+                    panel(box_at(0.46, 0.16, 0.92, 0.28), 0xdbe3f4);
+                    panel(box_at(0.46, 0.34, 0.78, 0.44), 0x7b89a6);
+                    panel(box_at(0.08, 0.60, 0.92, 0.65), accent);
+                    c.text("‹   ▶   ›", box_at(0., 0.68, 1., 0.99), 10., true, 0xffffff, 1);
+                }
             }
-            c.round([x, t + 4., x + size, t + 4. + size], if disc { size / 2. } else { 5. }, accent, 255, false, false);
-            c.text("‹     ▶     ›", box_at(0., 0.68, 1., 0.99), 11., true, 0xffffff, 1);
         }
         Preview::Calendar if key == "poster" => {
             c.text("24", box_at(0.08, 0.04, 0.7, 0.62), 26., false, 0xffffff, 0);

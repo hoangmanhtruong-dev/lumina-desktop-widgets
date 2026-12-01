@@ -23,6 +23,7 @@ pub(super) enum Action {
     Remove(String),
     Save(String),
     Pin(String),
+    PinToMacDock(String),
 }
 pub(super) struct Row {
     label: String,
@@ -177,6 +178,15 @@ impl App {
                     }
                     .into();
                     push("Open", Action::Open(id.clone()), 1, true, false);
+                    if self.desktop_mode.as_ref().is_some_and(|dm| dm.is_active()) {
+                        push(
+                            crate::locale::tr("Pin to Mac Dock", "Ghim xuống thanh Dock"),
+                            Action::PinToMacDock(id.clone()),
+                            0,
+                            true,
+                            false,
+                        );
+                    }
                     if item.target.eq_ignore_ascii_case("shell:RecycleBinFolder") {
                         push(
                             "Empty Recycle Bin",
@@ -428,6 +438,32 @@ impl App {
         });
         self.popup = None;
         match action {
+            Action::PinToMacDock(id) => {
+                if let Some(item) = self.dock.items.iter().find(|i| i.id == id).cloned() {
+                    let icon_path = item
+                        .icon
+                        .as_deref()
+                        .and_then(|name| {
+                            let p = std::path::Path::new(name);
+                            if p.components().count() == 1 {
+                                let c = self.root.join("config/icons").join(p);
+                                c.is_file().then(|| c.to_string_lossy().into_owned())
+                            } else {
+                                p.is_file().then(|| name.to_owned())
+                            }
+                        })
+                        .or_else(|| item.icon_source.clone().filter(|s| !s.trim().is_empty()));
+                    if let Some(dm) = &mut self.desktop_mode {
+                        dm.pin_app_to_dock(crate::desktop_mode::config::DockPin {
+                            name: item.name,
+                            target: item.target,
+                            args: item.args,
+                            icon_path,
+                        });
+                        self.status = crate::locale::tr("Pinned to Mac Dock", "Đã ghim xuống thanh Dock").into();
+                    }
+                }
+            }
             Action::Pin(id) => {
                 if let Some(item) = self.dock.items.iter_mut().find(|i| i.id == id) {
                     item.catalog = false;

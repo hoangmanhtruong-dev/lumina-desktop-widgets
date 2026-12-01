@@ -325,6 +325,30 @@ unsafe fn restore_workarea_rect(mut rc: RECT) {
     SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA as usize, 0);
 }
 
+/// Runs `SPI_SETWORKAREA` + broadcast on a dedicated background worker so toggling
+/// Windows Taskbar hiding NEVER freezes the UI thread for 500–2000ms.
+fn apply_workarea_async(rc: RECT) {
+    use std::sync::{mpsc, OnceLock};
+    static TX: OnceLock<mpsc::Sender<RECT>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<RECT>();
+        let _ = std::thread::Builder::new()
+            .name("lumen-shell-workarea".into())
+            .spawn(move || {
+                while let Ok(mut latest) = rx.recv() {
+                    while let Ok(newer) = rx.try_recv() {
+                        latest = newer;
+                    }
+                    unsafe {
+                        restore_workarea_rect(latest);
+                    }
+                }
+            });
+        tx
+    });
+    let _ = tx.send(rc);
+}
+
 /// Manages hiding/restoring the primary Windows taskbar & Desktop icons with a crash-recovery guard.
 pub struct TaskbarController {
     root: PathBuf,
@@ -443,7 +467,7 @@ impl TaskbarController {
         } else {
             restore_taskbar_now();
             if let Some(rc) = self.saved_workarea.take() {
-                restore_workarea_rect(rc);
+                apply_workarea_async(rc);
             }
             self.taskbar_hidden = false;
             self.cleanup_lock_if_idle();
@@ -457,8 +481,7 @@ impl TaskbarController {
             && cur.bottom < mon.bottom
         {
             cur.bottom = mon.bottom;
-            SystemParametersInfoW(SPI_SETWORKAREA, 0, &mut cur as *mut RECT as _, 0);
-            SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA as usize, 0);
+            apply_workarea_async(cur);
         }
     }
 

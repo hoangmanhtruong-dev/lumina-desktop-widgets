@@ -54,9 +54,9 @@ impl Config {
 
     pub fn save(&self, root: &Path) -> Result<(), String> {
         let own = root.join("config/native-sysmon.json");
-        std::fs::create_dir_all(own.parent().unwrap()).ok();
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&own, bytes).map_err(|e| e.to_string())
+        crate::model::write_config_async(own, bytes);
+        Ok(())
     }
 }
 

@@ -159,6 +159,11 @@ impl State {
             });
         if self.backdrop.is_none() || self.key != key && !frozen {
             fill(dc, rect, self.pal.surface);
+            if !cfg!(test) && crate::glass::frosted_glass() && self.glass.borrow().available() {
+                self.glass
+                    .borrow()
+                    .draw_blended(dc, self.hwnd, rect.right, rect.bottom, 58);
+            }
             let c = Canvas::new(dc, self.dpi);
             controls::chrome(&c, w, h, &self.title, self.pal);
             if !self.pages.is_empty() {
@@ -264,6 +269,27 @@ impl State {
             None => painter.subtitle(&self.subtitle),
         }
         let positions = layout::row_layout(&self.rows, area);
+        // Pre-pass: paint unified macOS Sequoia Inset Grouped Glass Containers
+        // around contiguous runs of standard setting rows + 1px inset dividers.
+        let mut idx = 0;
+        while idx < self.rows.len() {
+            if layout::is_groupable(&self.rows[idx]) {
+                let start = idx;
+                let mut dividers = Vec::new();
+                while idx + 1 < self.rows.len() && layout::is_groupable(&self.rows[idx + 1]) {
+                    dividers.push(positions[idx][3]);
+                    idx += 1;
+                }
+                let group_bounds = [
+                    positions[start][0],
+                    positions[start][1],
+                    positions[start][2],
+                    positions[idx][3],
+                ];
+                painter.group_container(group_bounds, &dividers);
+            }
+            idx += 1;
+        }
         for (row, bounds) in self.rows.iter().zip(&positions) {
             painter.row(row, *bounds);
         }

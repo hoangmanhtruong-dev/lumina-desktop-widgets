@@ -190,6 +190,7 @@ impl WidgetCluster {
                     s.visible = true;
                     s.sample_metrics();
                     ShowWindow(card.hwnd, SW_SHOWNOACTIVATE);
+                    crate::desktop_layer::pin(card.hwnd);
                     let interval = match card.kind {
                         CardKind::Clock => 1000,
                         CardKind::System => 2000,
@@ -217,6 +218,14 @@ impl WidgetCluster {
                 s.visible = false;
                 KillTimer(card.hwnd, TIMER_TICK);
                 ShowWindow(card.hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    pub unsafe fn pin_to_desktop(&self) {
+        for card in &self.cards {
+            if card.state.borrow().visible {
+                crate::desktop_layer::pin(card.hwnd);
             }
         }
     }
@@ -676,11 +685,13 @@ unsafe extern "system" fn card_proc(
             }
             0
         }
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
         WM_NCHITTEST => HTCAPTION as isize,
         WM_EXITSIZEMOVE => {
             if let Ok(mut s) = cell.try_borrow_mut() {
                 s.save_position();
             }
+            crate::desktop_layer::pin(hwnd);
             0
         }
         WM_NCDESTROY => {

@@ -5,7 +5,7 @@ mod media;
 mod media_card;
 mod brightness;
 mod extra_cards;
-mod mixer;
+pub(crate) mod mixer;
 mod quick;
 mod display_restore;
 pub(crate) use display_restore::external_monitor_active;

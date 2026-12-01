@@ -1,4 +1,4 @@
-# Lumina Desktop Widgets · Add-ons (`lumina_pro_monthly`, `lumina_pro_yearly`, `lumina_pro` · v1.0.0)
+# Lumina Desktop Widgets · Add-ons (`lumina_pro_monthly`, `lumina_pro_yearly`, `lumina_pro` · v1.0.1)
 
 | Add-on | Partner Center Type | Internal Product ID (Offer Token) | Proposed USD Price | Trial / Launch Promo |
 |---|---|---|---|---|

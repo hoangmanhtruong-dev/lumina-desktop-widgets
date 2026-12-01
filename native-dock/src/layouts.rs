@@ -64,6 +64,92 @@ pub fn position(
     [x.clamp(left, max_x), (top + margin).min(max_y)]
 }
 
+/// Returns whether a widget already has an explicit saved `position` on disk,
+/// so default Bento placement only applies to widgets that have never been placed yet.
+pub fn has_saved_position(root: &std::path::Path, id: &str) -> bool {
+    let file = match id {
+        "launcher" => "native-dock.json",
+        "clock" => "native-clock.json",
+        "clock-two" => "native-clock-secondary.json",
+        "calendar" => "native-calendar.json",
+        "sysmon" => "native-sysmon.json",
+        "battery" => "native-battery.json",
+        "weather" => "native-weather.json",
+        "pomodoro" => "native-pomodoro.json",
+        "notes" => "native-notes.json",
+        "music" => "native-music.json",
+        "controls" => "native-controls.json",
+        _ => return false,
+    };
+    let Ok(bytes) = std::fs::read(root.join("config").join(file)) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    val.get("position").is_some_and(|p| !p.is_null())
+}
+
+/// Curated non-overlapping Bento Grid default bounds `[x, y, width, height]` (physical px)
+/// for all 11 Lumina Widgets so enabling all of them at once produces a balanced desktop.
+pub fn default_bento_bounds(
+    id: &str,
+    work: [i32; 4],
+    dpi: f32,
+    top_inset_dip: f32,
+) -> [i32; 4] {
+    let [left, top, right, bottom] = work;
+    let px = |dip: f32| (dip * dpi).round() as i32;
+    let margin = px(20.0);
+    let gap = px(14.0);
+    let top_y = top + margin + px(top_inset_dip);
+
+    let col1_x = left + margin;
+    let col2_x = col1_x + px(286.0) + gap;
+    let right_col_w = px(286.0);
+    let col4_x = right - margin - right_col_w;
+    let col3_x = col4_x - gap - px(296.0);
+
+    let raw = match id {
+        // Left column: Clock -> Weather -> Control Center
+        "clock" => [col1_x, top_y, px(236.0), px(236.0)],
+        "weather" => [col1_x, top_y + px(236.0) + gap, px(286.0), px(214.0)],
+        "controls" => [
+            col1_x,
+            top_y + px(236.0) + gap + px(214.0) + gap,
+            px(256.0),
+            px(284.0),
+        ],
+        // Inner-left column: Secondary Clock -> Sticky Notes
+        "clock-two" => [col2_x, top_y, px(224.0), px(224.0)],
+        "notes" => [col2_x, top_y + px(224.0) + gap, px(296.0), px(332.0)],
+        // Inner-right column: Music -> Pomodoro
+        "music" => [col3_x - px(16.0), top_y, px(312.0), px(220.0)],
+        "pomodoro" => [col3_x + px(8.0), top_y + px(220.0) + gap, px(280.0), px(214.0)],
+        // Far-right column: Calendar -> System Monitor -> Battery
+        "calendar" => [col4_x, top_y, right_col_w, px(304.0)],
+        "sysmon" => [col4_x, top_y + px(304.0) + gap, right_col_w, px(180.0)],
+        "battery" => [
+            col4_x,
+            top_y + px(304.0) + gap + px(180.0) + gap,
+            right_col_w,
+            px(168.0),
+        ],
+        // Bottom-center: App Dock
+        _ => {
+            let dw = px(680.0);
+            let dh = px(336.0);
+            [
+                left + ((right - left) - dw) / 2,
+                bottom - margin - dh,
+                dw,
+                dh,
+            ]
+        }
+    };
+    fit_bounds(work, raw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

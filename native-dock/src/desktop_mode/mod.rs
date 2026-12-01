@@ -37,6 +37,7 @@ pub enum DesktopAction {
     ToggleCalendar,
     ToggleBattery,
     ToggleNotificationCenter,
+    OpenNotificationCenterLeft,
     ToggleLuminaWidget(String),
     ToggleIsland,
     ToggleDock,
@@ -152,6 +153,17 @@ impl DesktopModeHost {
             if let Some(i) = &mut self.island {
                 i.set_menu_bar_visible(self.config.menu_bar);
                 i.show();
+                windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                    i.hwnd(),
+                    windows_sys::Win32::UI::WindowsAndMessaging::HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                        | windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                        | windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+                );
             }
         } else if let Some(i) = &mut self.island {
             i.hide();
@@ -307,12 +319,25 @@ impl DesktopModeHost {
             if let Some(d) = &mut self.dock {
                 d.record_foreground(fg_hwnd as isize);
             }
+            if let Some(w) = &self.widgets {
+                w.pin_to_desktop();
+            }
         }
         self.tick_fullscreen();
     }
 
     pub unsafe fn send_test_notification(&mut self) {
         self.notifications.push_test_notification();
+    }
+
+    pub unsafe fn pin_app_to_dock(&mut self, pin: config::DockPin) {
+        if !self.config.pinned_apps.iter().any(|p| p.target.eq_ignore_ascii_case(&pin.target) && p.args == pin.args) {
+            self.config.pinned_apps.push(pin.clone());
+            self.config.save_async(&self.root);
+        }
+        if let Some(d) = &mut self.dock {
+            d.add_or_update_pin(pin);
+        }
     }
 
     pub unsafe fn toggle_taskbar_peek(&mut self) {
@@ -423,7 +448,11 @@ impl DesktopModeHost {
     }
 
     pub unsafe fn toggle_notification_center(&mut self) {
-        self.notifications.toggle_center();
+        self.toggle_notification_center_at(false);
+    }
+
+    pub unsafe fn toggle_notification_center_at(&mut self, anchor_left: bool) {
+        self.notifications.toggle_center_at(anchor_left);
         let unread = self.notifications.unread_count();
         if let Some(m) = &mut self.menubar {
             m.set_unread_notifs(unread);
@@ -450,6 +479,19 @@ impl DesktopModeHost {
 
     pub unsafe fn shutdown(&mut self) {
         self.shell_hook = None;
+        // Visually hide every Desktop Mode surface first (<3ms) so exiting feels instant.
+        if let Some(m) = &mut self.menubar {
+            m.hide();
+        }
+        if let Some(i) = &mut self.island {
+            i.hide();
+        }
+        if let Some(d) = &mut self.dock {
+            d.hide();
+        }
+        if let Some(w) = &mut self.widgets {
+            w.hide_all();
+        }
         self.notifications.stop();
         self.taskbar.restore();
         self.menubar = None;

@@ -83,6 +83,13 @@ impl PopupItem {
             separator: true,
         }
     }
+    pub fn disabled(label: impl Into<String>) -> Self {
+        Self {
+            id: 0,
+            label: label.into(),
+            separator: false,
+        }
+    }
 }
 
 struct PopupState {
@@ -269,6 +276,17 @@ impl PopupState {
                 );
                 continue;
             }
+            if item.id == 0 {
+                c.text_weighted(
+                    &item.label,
+                    [rect[0] + 10.0, rect[1], rect[2] - 10.0, rect[3]],
+                    11.0,
+                    600,
+                    if self.light { rgb(110, 118, 134) } else { rgb(148, 158, 178) },
+                    0,
+                );
+                continue;
+            }
             let hovered = self.hover == Some(i);
             if hovered {
                 c.round(rect, 7.0, accent, 235, false, false);
@@ -292,7 +310,7 @@ impl PopupState {
         let x = px as f32 / self.dpi;
         let y = py as f32 / self.dpi;
         for (i, item) in self.items.iter().enumerate() {
-            if item.separator {
+            if item.separator || item.id == 0 {
                 continue;
             }
             let r = self.rects[i];

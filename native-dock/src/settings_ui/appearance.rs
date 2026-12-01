@@ -8,6 +8,7 @@ pub(crate) enum WidgetTemplate {
     Standard,
     Compact,
     Dashboard,
+    Studio,
 }
 
 impl WidgetTemplate {
@@ -15,7 +16,7 @@ impl WidgetTemplate {
         match self {
             Self::Standard => fit,
             Self::Compact => fit.min(0.82),
-            Self::Dashboard => fit,
+            Self::Dashboard | Self::Studio => fit,
         }
     }
 }
@@ -27,6 +28,12 @@ pub(crate) fn appearance_rows(
     preview: crate::widget_templates::Preview,
     dashboard_label: &str,
 ) -> Vec<Row> {
+    let studio_label = match preview {
+        crate::widget_templates::Preview::Weather => crate::locale::tr("Sky Studio", "Bầu trời Studio"),
+        crate::widget_templates::Preview::Monitor => crate::locale::tr("Ring Gauges", "Đồng hồ vòng"),
+        crate::widget_templates::Preview::Power => crate::locale::tr("Power Studio", "Năng lượng Studio"),
+        _ => crate::locale::tr("Studio Pro", "Studio Pro"),
+    };
     vec![
         Row::slider(1, crate::locale::tr("Opacity", "Độ đậm nền"), opacity, 0., 100., "%"),
         Row::choices(2, crate::locale::tr("Palette", "Bảng màu"), palette, palette_choices()),
@@ -37,11 +44,13 @@ pub(crate) fn appearance_rows(
                 WidgetTemplate::Standard => "standard",
                 WidgetTemplate::Compact => "compact",
                 WidgetTemplate::Dashboard => "dashboard",
+                WidgetTemplate::Studio => "studio",
             },
             vec![
                 Choice::new("standard", crate::locale::tr("Standard", "Tiêu chuẩn"), None),
                 Choice::new("compact", crate::locale::tr("Compact", "Thu gọn"), None),
                 Choice::new("dashboard", dashboard_label, None),
+                Choice::new("studio", studio_label, None),
             ],
             preview,
         ),
@@ -64,11 +73,18 @@ pub(crate) fn apply_appearance(
             true
         }
         (3, Value::Choice(value)) => {
-            *template = match value.as_str() {
+            let next = match value.as_str() {
                 "compact" => WidgetTemplate::Compact,
                 "dashboard" => WidgetTemplate::Dashboard,
+                "studio" => WidgetTemplate::Studio,
                 _ => WidgetTemplate::Standard,
             };
+            if matches!(next, WidgetTemplate::Dashboard | WidgetTemplate::Studio)
+                && !crate::desktop_mode::config::has_pro_access()
+            {
+                return false;
+            }
+            *template = next;
             false
         }
         _ => false,

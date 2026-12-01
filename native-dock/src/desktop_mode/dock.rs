@@ -173,6 +173,7 @@ struct State {
     appbar: EdgeAppBar,
     hidden_offset: f32,
     target_hidden: bool,
+    bottom_dwell_since: Option<Instant>,
     pinned: Vec<DockPin>,
     resolved_pin_stems: Vec<String>,
     running: Vec<RunningWindow>,
@@ -225,11 +226,12 @@ impl GlassDock {
             return Err(std::io::Error::last_os_error().to_string());
         }
 
-        let pinned = if config.pinned_apps.is_empty() {
+        let mut pinned = if config.pinned_apps.is_empty() {
             seed_pins_from_launcher(root)
         } else {
             config.pinned_apps.clone()
         };
+        enrich_pins_from_launcher(root, &mut pinned);
         let resolved_pin_stems = compute_pin_stems_fast(&pinned);
 
         let (_, dpi) = primary_monitor_rect();
@@ -252,6 +254,7 @@ impl GlassDock {
             appbar: EdgeAppBar::bottom(null_mut(), APPBAR_CALLBACK),
             hidden_offset: 0.0,
             target_hidden: false,
+            bottom_dwell_since: None,
             pinned,
             resolved_pin_stems,
             running: Vec::new(),
@@ -442,6 +445,26 @@ impl GlassDock {
 
     pub fn take_actions(&mut self) -> Vec<DesktopAction> {
         std::mem::take(&mut self.state.borrow_mut().pending_actions)
+    }
+
+    pub unsafe fn add_or_update_pin(&mut self, mut pin: DockPin) {
+        let mut s = self.state.borrow_mut();
+        let mut temp = vec![pin];
+        enrich_pins_from_launcher(&s.root, &mut temp);
+        pin = temp.remove(0);
+        if let Some(existing) = s.pinned.iter_mut().find(|p| p.target.eq_ignore_ascii_case(&pin.target) && p.args == pin.args) {
+            if existing.icon_path.is_none() && pin.icon_path.is_some() {
+                existing.icon_path = pin.icon_path;
+            }
+        } else {
+            s.pinned.push(pin);
+        }
+        s.resolved_pin_stems = compute_pin_stems_fast(&s.pinned);
+        s.request_pin_resolution();
+        s.save_pins();
+        s.rebuild_entries();
+        s.reposition();
+        InvalidateRect(s.hwnd, null(), 0);
     }
 }
 
@@ -952,9 +975,19 @@ impl State {
         let (mon, dpi) = primary_monitor_rect();
         let mut pt: POINT = zeroed();
         GetCursorPos(&mut pt);
-        let near_bottom = pt.y >= mon.bottom - (8.0 * dpi).round() as i32
+        // True macOS Edge-Push Dwell: only wake auto-hidden Dock when the cursor
+        // pushes right against the physical bottom edge (2px) for 180ms continuously,
+        // so buttons near the bottom of maximized apps (e.g. model pickers) are never blocked.
+        let at_bottom_edge = pt.y >= mon.bottom - 2
             && pt.x >= mon.left
             && pt.x <= mon.right;
+        let near_bottom = if at_bottom_edge {
+            let since = *self.bottom_dwell_since.get_or_insert_with(Instant::now);
+            since.elapsed() >= Duration::from_millis(180)
+        } else {
+            self.bottom_dwell_since = None;
+            false
+        };
         let mut rc: RECT = zeroed();
         GetWindowRect(self.hwnd, &mut rc);
         let over_dock = self.hidden_offset < 0.5
@@ -1083,8 +1116,8 @@ impl State {
         let Some(mut frame) = self
             .frame
             .take()
-            .filter(|b| b.matches_geometry(r.right, r.bottom, self.dpi, 0.0))
-            .or_else(|| Buffer::new(r.right, r.bottom, self.dpi, 0.0))
+            .filter(|b| b.width == r.right && b.height == r.bottom && b.dpi == self.dpi)
+            .or_else(|| Buffer::plain(r.right, r.bottom, self.dpi))
         else {
             return;
         };
@@ -1097,7 +1130,7 @@ impl State {
             self.hidden_offset * (self.dock_h_dip() + DOCK_MARGIN_BOTTOM + 6.0)
         };
         if !self.reserve_space && self.hidden_offset >= 0.995 {
-            frame.present_with_alpha(self.hwnd, true);
+            frame.upload(self.hwnd);
             self.frame = Some(frame);
             return;
         }
@@ -1293,7 +1326,7 @@ impl State {
         }
 
         drop(c);
-        frame.present_with_alpha(self.hwnd, true);
+        frame.upload(self.hwnd);
         self.frame = Some(frame);
     }
 
@@ -1338,11 +1371,15 @@ impl State {
                     PopupItem::item(3, tr("Weather & Forecast", "Thời tiết & Dự báo")),
                     PopupItem::item(4, tr("Focus & Pomodoro", "Hẹn giờ Pomodoro")),
                     PopupItem::item(5, tr("Control Center", "Trung tâm điều khiển")),
-                    PopupItem::item(6, tr("Calendar", "Lịch")),
+                    PopupItem::sep(),
+                    PopupItem::item(6, tr("Calendar Widget", "Widget Lịch lớn")),
+                    PopupItem::item(11, tr("Clock Widget", "Widget Đồng hồ")),
+                    PopupItem::item(12, tr("System Monitor", "Widget Hệ thống")),
+                    PopupItem::item(13, tr("Battery Status", "Widget Pin")),
                     PopupItem::sep(),
                     PopupItem::item(10, tr("Test macOS Notification", "Gửi thông báo thử (macOS)")),
                     PopupItem::item(7, tr("Lumina Settings…", "Cài đặt Lumina…")),
-                    PopupItem::item(8, tr("Exit to Windows (Off Desktop Mode)", "Về giao diện Windows (Tắt chế độ Mac)")),
+                    PopupItem::item(8, tr("Exit to Windows (Off Mac Mode)", "Về giao diện Windows (Tắt chế độ Mac)")),
                     PopupItem::item(9, tr("Quit Lumina", "Thoát hẳn Lumina")),
                 ];
                 self.pending_popup = Some(PendingPopup::Widgets);
@@ -1500,8 +1537,11 @@ impl State {
                 2 => self.push_action(DesktopAction::ToggleLuminaWidget("notes".into())),
                 3 => self.push_action(DesktopAction::ToggleLuminaWidget("weather".into())),
                 4 => self.push_action(DesktopAction::ToggleLuminaWidget("pomodoro".into())),
-                5 => self.push_action(DesktopAction::ToggleControlCenter),
-                6 => self.push_action(DesktopAction::ToggleCalendar),
+                5 => self.push_action(DesktopAction::ToggleLuminaWidget("controls".into())),
+                6 => self.push_action(DesktopAction::ToggleLuminaWidget("calendar".into())),
+                11 => self.push_action(DesktopAction::ToggleLuminaWidget("clock".into())),
+                12 => self.push_action(DesktopAction::ToggleLuminaWidget("sysmon".into())),
+                13 => self.push_action(DesktopAction::ToggleLuminaWidget("battery".into())),
                 7 => self.push_action(DesktopAction::OpenSettings),
                 8 => self.push_action(DesktopAction::DisableDesktopMode),
                 9 => self.push_action(DesktopAction::QuitApp),
@@ -1806,9 +1846,8 @@ unsafe extern "system" fn wnd_proc(
                 let cx = pt.x as f32 / s.dpi;
                 let cy = pt.y as f32 / s.dpi;
                 if !s.reserve_space && s.hidden_offset > 0.85 {
-                    // Thin 8px bottom hover strip wakes auto-hidden Dock at 0ms latency;
-                    // everything above passes clicks straight through to apps underneath.
-                    return if cy >= win_h - 8.0 {
+                    // Ultra-thin 2px bottom edge strip: never intercepts clicks on bottom bars of maximized apps.
+                    return if cy >= win_h - 2.0 {
                         HTCLIENT as isize
                     } else {
                         HTTRANSPARENT as isize
@@ -2193,6 +2232,58 @@ fn compute_pin_stems_fast(pins: &[DockPin]) -> Vec<String> {
         .collect()
 }
 
+fn resolve_item_icon_path(root: &Path, item: &crate::model::Item) -> Option<String> {
+    if let Some(name) = &item.icon {
+        let p = Path::new(name);
+        if p.components().count() == 1
+            && matches!(p.components().next(), Some(std::path::Component::Normal(_)))
+        {
+            let candidate = root.join("config/icons").join(p);
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        } else if p.is_file() {
+            return Some(name.clone());
+        }
+    }
+    if let Some(src) = &item.icon_source {
+        let trimmed = src.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).exists() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    if item.kind == "aumid" && !item.target.starts_with("shell:") {
+        return Some(format!("shell:AppsFolder\\{}", item.target));
+    }
+    None
+}
+
+fn enrich_pins_from_launcher(root: &Path, pins: &mut [DockPin]) {
+    let Ok(bytes) = std::fs::read(root.join("config/native-dock.json")) else {
+        return;
+    };
+    let Ok(dock) = serde_json::from_slice::<crate::model::Dock>(&bytes) else {
+        return;
+    };
+    for pin in pins.iter_mut() {
+        let has_valid_custom = pin
+            .icon_path
+            .as_deref()
+            .is_some_and(|p| p.starts_with("shell:") || Path::new(p).is_file());
+        if has_valid_custom {
+            continue;
+        }
+        if let Some(matched) = dock.items.iter().find(|it| {
+            (it.target.eq_ignore_ascii_case(&pin.target) && it.args == pin.args)
+                || it.name.eq_ignore_ascii_case(&pin.name)
+        }) {
+            if let Some(icon) = resolve_item_icon_path(root, matched) {
+                pin.icon_path = Some(icon);
+            }
+        }
+    }
+}
+
 fn seed_pins_from_launcher(root: &Path) -> Vec<DockPin> {
     let Ok(bytes) = std::fs::read(root.join("config/native-dock.json")) else {
         return Vec::new();
@@ -2204,11 +2295,14 @@ fn seed_pins_from_launcher(root: &Path) -> Vec<DockPin> {
         .into_iter()
         .filter(|i| !i.target.is_empty())
         .take(7)
-        .map(|i| DockPin {
-            name: i.name,
-            target: i.target,
-            args: i.args,
-            icon_path: None,
+        .map(|i| {
+            let icon_path = resolve_item_icon_path(root, &i);
+            DockPin {
+                name: i.name,
+                target: i.target,
+                args: i.args,
+                icon_path,
+            }
         })
         .collect()
 }
@@ -2270,10 +2364,105 @@ pub(crate) fn resolve_lnk_target(path: &str) -> Option<String> {
     }
 }
 
+/// Reads an explicit custom `IconLocation` from a `.lnk` shortcut (used by Chrome/Edge PWAs).
+fn resolve_lnk_icon_location(path: &str) -> Option<String> {
+    if !path.to_ascii_lowercase().ends_with(".lnk") {
+        return None;
+    }
+    unsafe {
+        let clsid_shell_link = GUID::from_u128(0x00021401_0000_0000_c000_000000000046);
+        let iid_ishelllink_w = GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);
+        let iid_ipersistfile = GUID::from_u128(0x0000010b_0000_0000_c000_000000000046);
+
+        let mut link: *mut c_void = null_mut();
+        if CoCreateInstance(
+            &clsid_shell_link,
+            null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &iid_ishelllink_w,
+            &mut link,
+        ) < 0
+            || link.is_null()
+        {
+            return None;
+        }
+        let vtbl = *(link as *const *const usize);
+        let qi: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32 =
+            std::mem::transmute(*vtbl.add(0));
+        let release_link: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute(*vtbl.add(2));
+        // IShellLinkW::GetIconLocation is vtable slot 16
+        let get_icon_loc: unsafe extern "system" fn(*mut c_void, *mut u16, i32, *mut i32) -> i32 =
+            std::mem::transmute(*vtbl.add(16));
+
+        let mut pf: *mut c_void = null_mut();
+        let mut icon_loc = None;
+        if qi(link, &iid_ipersistfile, &mut pf) >= 0 && !pf.is_null() {
+            let pf_vtbl = *(pf as *const *const usize);
+            let release_pf: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*pf_vtbl.add(2));
+            let load_pf: unsafe extern "system" fn(*mut c_void, *const u16, u32) -> i32 =
+                std::mem::transmute(*pf_vtbl.add(5));
+            if load_pf(pf, wide(path).as_ptr(), 0) >= 0 {
+                let mut buf = [0u16; 520];
+                let mut idx: i32 = 0;
+                if get_icon_loc(link, buf.as_mut_ptr(), buf.len() as i32, &mut idx) >= 0 {
+                    let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+                    if len > 0 {
+                        let s = String::from_utf16_lossy(&buf[..len]);
+                        if Path::new(&s).exists() {
+                            icon_loc = Some(s);
+                        }
+                    }
+                }
+            }
+            release_pf(pf);
+        }
+        release_link(link);
+        icon_loc
+    }
+}
+
 /// Extracts a crisp 128×128 RGBA icon WITHOUT Windows `.lnk` shortcut arrows (`↗`).
-/// Strategy: resolve `.lnk` -> `PrivateExtractIconsW(256)` -> `IShellItemImageFactory(SIIGBF_ICONONLY)` -> `SHGetFileInfoW` fallback.
+/// Strategy: raster image (`.png`/`.jpg`/`.webp`) -> `.lnk` custom `IconLocation` ->
+/// `PrivateExtractIconsW(256)` -> `IShellItemImageFactory(SIIGBF_ICONONLY)` -> `SHGetFileInfoW`.
 pub(crate) unsafe fn extract_clean_icon_rgba(raw_path: &str, size: i32) -> Option<Vec<u8>> {
-    let target = resolve_lnk_target(raw_path).unwrap_or_else(|| raw_path.to_owned());
+    let raw_lower = raw_path.to_ascii_lowercase();
+    if matches!(
+        Path::new(&raw_lower).extension().and_then(|e| e.to_str()),
+        Some("png" | "jpg" | "jpeg" | "webp" | "bmp")
+    ) {
+        if let Ok(img) = image::open(raw_path) {
+            let resized = img.resize_exact(
+                size as u32,
+                size as u32,
+                image::imageops::FilterType::Lanczos3,
+            );
+            return Some(resized.into_rgba8().into_raw());
+        }
+    }
+
+    // Check if `.lnk` has an explicit custom IconLocation (e.g. Chrome/Edge PWA shortcuts like GitHub, ChatGPT!)
+    if raw_lower.ends_with(".lnk") {
+        if let Some(custom_ico) = resolve_lnk_icon_location(raw_path) {
+            if !custom_ico.eq_ignore_ascii_case(raw_path) {
+                if let Some(rgba) = extract_clean_icon_rgba(&custom_ico, size) {
+                    return Some(rgba);
+                }
+            }
+        }
+    }
+
+    let resolved_target = resolve_lnk_target(raw_path);
+    let is_pwa_proxy = resolved_target.as_deref().is_some_and(|t| {
+        let tl = t.to_ascii_lowercase();
+        tl.ends_with("chrome_proxy.exe") || tl.ends_with("msedge_proxy.exe")
+    });
+    let target = if is_pwa_proxy {
+        raw_path.to_owned()
+    } else {
+        resolved_target.unwrap_or_else(|| raw_path.to_owned())
+    };
     let lower = target.to_ascii_lowercase();
     let is_pe = lower.ends_with(".exe") || lower.ends_with(".ico") || lower.ends_with(".dll");
 

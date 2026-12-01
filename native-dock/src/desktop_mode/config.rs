@@ -118,7 +118,7 @@ fn default_false() -> bool {
 }
 
 fn default_dock_icon_size() -> f32 {
-    44.0
+    46.0
 }
 
 fn default_dock_mag_scale() -> f32 {
@@ -183,7 +183,7 @@ impl Default for Config {
             menu_bar: true,
             dynamic_island: true,
             glass_dock: true,
-            hide_taskbar: false,
+            hide_taskbar: true,
             hide_desktop_icons: true,
             widgets_enabled: true,
             widget_calendar: true,
@@ -192,9 +192,9 @@ impl Default for Config {
             widget_system: true,
             theme: ThemeMode::Dark,
             dock_magnification: true,
-            dock_icon_size: 44.0,
+            dock_icon_size: 46.0,
             dock_mag_scale: 0.36,
-            dock_auto_hide: false,
+            dock_auto_hide: true,
             dock_intelli_hide: true,
             dock_reserve_space: false,
             intelli_hide_migrated: true,
@@ -270,10 +270,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_defaults_keep_taskbar_hiding_off() {
+    fn config_defaults_enable_full_mac_experience() {
         let cfg = Config::default();
         assert!(!cfg.enabled);
-        assert!(!cfg.hide_taskbar);
+        assert!(cfg.hide_taskbar);
+        assert!(cfg.dock_auto_hide);
+        assert_eq!(cfg.dock_icon_size, 46.0);
         assert!(cfg.menu_bar);
         assert!(cfg.dynamic_island);
         assert!(cfg.glass_dock);

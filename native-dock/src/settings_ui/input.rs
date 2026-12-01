@@ -97,7 +97,23 @@ pub(super) unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                 metrics::CAPTION,
             ) as isize
         }
-        WM_NCLBUTTONDOWN if (HTLEFT..=HTBOTTOMRIGHT).contains(&(wp as u32)) => {
+        WM_SETCURSOR => {
+            let ht = (lp & 0xffff) as u32;
+            let cursor = match ht {
+                HTLEFT | HTRIGHT => Some(IDC_SIZEWE),
+                HTTOP | HTBOTTOM => Some(IDC_SIZENS),
+                HTTOPLEFT | HTBOTTOMRIGHT => Some(IDC_SIZENWSE),
+                HTTOPRIGHT | HTBOTTOMLEFT => Some(IDC_SIZENESW),
+                _ => None,
+            };
+            if let Some(cur) = cursor {
+                SetCursor(LoadCursorW(null_mut(), cur));
+                return 1;
+            }
+            drop(s);
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_NCLBUTTONDOWN if wp as u32 == HTCAPTION || (HTLEFT..=HTBOTTOMRIGHT).contains(&(wp as u32)) => {
             s.drag = Some(begin_drag(wp as u32, hwnd));
             drop(s);
             SetCapture(hwnd);

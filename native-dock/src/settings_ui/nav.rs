@@ -1,6 +1,5 @@
-//! Left navigation of a paged settings window. It is painted into the static
-//! backdrop and restored over the scrolled content each frame, so scrolling
-//! never re-renders it.
+//! Left navigation of a paged settings window (macOS Sequoia System Settings style):
+//! Translucent tinted sidebar pane + colorful 24x24 Squircle icon tiles + rounded selection pill.
 use super::{
     layout,
     model::{Hit, Page, PageIcon, Target},
@@ -9,7 +8,6 @@ use super::{
 use crate::render::{Canvas, Image};
 use std::cell::RefCell;
 
-/// Navigation column width for a window `w` DIPs wide.
 pub(super) fn width(w: f32) -> f32 {
     if wide(w) {
         metrics::NAV_WIDE
@@ -17,14 +15,16 @@ pub(super) fn width(w: f32) -> f32 {
         metrics::NAV_RAIL
     }
 }
-/// Whether the navigation shows labels (otherwise an icon rail).
+
 pub(super) fn wide(w: f32) -> bool {
     w >= metrics::NAV_WIDE_MIN
 }
+
 pub(super) fn item_rect(index: usize, w: f32) -> [f32; 4] {
     let y = metrics::HEADER + 8. + index as f32 * (metrics::NAV_ITEM_HEIGHT + metrics::NAV_ITEM_GAP);
-    [8., y, width(w) - 8., y + metrics::NAV_ITEM_HEIGHT]
+    [10., y, width(w) - 10., y + metrics::NAV_ITEM_HEIGHT]
 }
+
 pub(super) fn hits(count: usize, w: f32) -> Vec<Hit> {
     (0..count)
         .map(|i| Hit {
@@ -32,6 +32,20 @@ pub(super) fn hits(count: usize, w: f32) -> Vec<Hit> {
             target: Target::Page(i),
         })
         .collect()
+}
+
+/// Signature macOS System Settings squircle tile color (Win32 COLORREF `0x00BBGGRR`).
+fn icon_tile_color(icon: PageIcon) -> u32 {
+    match icon {
+        PageIcon::Widgets => 0xff840a,     // Apple Blue #0A84FF
+        PageIcon::Appearance => 0xf25abf,  // Vivid Purple #BF5AF2
+        PageIcon::Layouts => 0xe6ad32,     // Ocean Cyan #32ADE6
+        PageIcon::DesktopMode => 0xe65c5e, // Indigo Violet #5E5CE6
+        PageIcon::System => 0x706c68,      // Space Slate #686C70
+        PageIcon::Pro => 0x0a9fff,         // Warm Amber Gold #FF9F0A
+        PageIcon::Updates => 0x58d130,     // Emerald Green #30D158
+        PageIcon::About => 0xffb838,       // Sky Blue #38B8FF
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -47,53 +61,69 @@ pub(super) fn draw(
     pal: Palette,
 ) {
     let sw = width(w);
+    // Frosted sidebar pane separation
+    c.round([1., 1., sw, h - 1.], 0., pal.sidebar, if pal.light { 165 } else { 150 }, false, false);
     c.line(
-        &[(sw - 0.5, metrics::HEADER), (sw - 0.5, h - 16.)],
+        &[(sw - 0.5, 10.), (sw - 0.5, h - 10.)],
         pal.stroke,
-        pal.stroke_alpha,
+        pal.stroke_alpha.saturating_add(6),
         1.,
     );
+
     let show_labels = wide(w);
     for (i, page) in pages.iter().enumerate() {
         let r = item_rect(i, w);
         let cy = (r[1] + r[3]) * 0.5;
         let target = Target::Page(i);
-        let wash = if pressed == Some(target) {
-            alpha::PRESSED
-        } else if i == active {
-            alpha::HOVER + 4
+        let is_active = i == active;
+
+        if is_active {
+            c.round(r, 10., pal.accent, if pal.light { 235 } else { 225 }, false, false);
+        } else if pressed == Some(target) {
+            c.round(r, 10., pal.ink, alpha::PRESSED, false, false);
         } else if hover == Some(target) {
-            alpha::HOVER - 4
+            c.round(r, 10., pal.ink, alpha::HOVER, false, false);
+        }
+
+        // Colorful 24x24 macOS Squircle Icon Tile
+        let tile_sz = 24.;
+        let tx = if show_labels {
+            r[0] + 9.
         } else {
-            0
+            (r[0] + r[2] - tile_sz) * 0.5
         };
-        if wash > 0 {
-            c.round(r, 6., pal.ink, wash, false, false);
+        let tile = [tx, cy - tile_sz * 0.5, tx + tile_sz, cy + tile_sz * 0.5];
+        if is_active {
+            c.round(tile, 6.5, 0xffffff, 48, false, false);
+        } else {
+            c.round(tile, 6.5, icon_tile_color(page.icon), 240, false, false);
         }
-        if i == active {
-            c.round([r[0], cy - 8., r[0] + 3., cy + 8.], 1.5, pal.accent, 255, false, false);
-        }
-        let icon_x = if show_labels { r[0] + 12. } else { (r[0] + r[2]) * 0.5 - 9. };
-        with_icon(page.icon, dpi, pal.ink, |image| {
-            c.image(image, [icon_x, cy - 9., icon_x + 18., cy + 9.]);
+        with_icon(page.icon, dpi, 0xffffff, |image| {
+            c.image(image, [tx + 4.5, cy - 7.5, tx + tile_sz - 4.5, cy + 7.5]);
         });
+
         if !show_labels {
             continue;
         }
-        let mut label_right = r[2] - 8.;
+        let mut label_right = r[2] - 10.;
         if let Some(badge) = &page.badge {
-            let bw = layout::text_width(badge, text::BADGE) + 12.;
+            let bw = layout::text_width(badge, text::BADGE) + 14.;
             let b = [r[2] - 8. - bw, cy - 9., r[2] - 8., cy + 9.];
-            c.stroke(b, 4., pal.strong, 170, 1.);
-            c.text_weighted(badge, b, text::BADGE, text::SEMIBOLD, pal.dim, 1);
+            if is_active {
+                c.round(b, 9., 0xffffff, 52, false, false);
+                c.text_weighted(badge, b, text::BADGE, text::SEMIBOLD, 0xffffff, 1);
+            } else {
+                c.round(b, 9., pal.ink, 24, false, false);
+                c.text_weighted(badge, b, text::BADGE, text::SEMIBOLD, pal.dim, 1);
+            }
             label_right = b[0] - 6.;
         }
         c.text_weighted(
             &page.label,
-            [r[0] + 42., cy - 11., label_right, cy + 11.],
+            [tx + tile_sz + 10., cy - 11., label_right, cy + 11.],
             text::LABEL,
-            if i == active { text::SEMIBOLD } else { text::REGULAR },
-            pal.ink,
+            if is_active { text::SEMIBOLD } else { text::REGULAR },
+            if is_active { 0xffffff } else { pal.ink },
             0,
         );
     }
@@ -115,9 +145,9 @@ fn path(icon: PageIcon) -> &'static str {
 thread_local! {
     static ICONS: RefCell<Vec<(PageIcon, u32, u32, Image)>> = const { RefCell::new(Vec::new()) };
 }
-/// Runs `f` with the icon rendered for `dpi` and `ink`, cached per thread.
+
 fn with_icon(icon: PageIcon, dpi: f32, ink: u32, f: impl Fn(&Image)) {
-    let px = (18. * dpi * 2.).ceil().max(1.) as u32;
+    let px = (15. * dpi * 2.).ceil().max(1.) as u32;
     let found = ICONS.with(|cache| {
         let cache = cache.borrow();
         cache
@@ -141,6 +171,7 @@ fn with_icon(icon: PageIcon, dpi: f32, ink: u32, f: impl Fn(&Image)) {
         cache.push((icon, px, ink, image));
     });
 }
+
 fn render(icon: PageIcon, px: u32, ink: u32) -> Option<Image> {
     let color = format!(
         "#{:02x}{:02x}{:02x}",
@@ -149,7 +180,7 @@ fn render(icon: PageIcon, px: u32, ink: u32) -> Option<Image> {
         (ink >> 16) & 255
     );
     let svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="{}"/></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"><path d="{}"/></svg>"#,
         path(icon)
     );
     let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).ok()?;
@@ -161,7 +192,7 @@ fn render(icon: PageIcon, px: u32, ink: u32) -> Option<Image> {
     );
     Image::from_rgba(px, px, pixmap.data().to_vec())
 }
-/// Drops cached icons (renderer sessions end in tests).
+
 pub(super) fn clear_cache() {
     ICONS.with(|cache| cache.borrow_mut().clear());
 }

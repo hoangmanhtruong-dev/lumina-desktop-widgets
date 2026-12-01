@@ -85,6 +85,7 @@ impl Config {
     pub fn save(&self, root: &Path) -> Result<(), String> {
         let own = root.join("config/native-weather.json");
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        crate::model::write_config(&own, &bytes).map_err(|e| e.to_string())
+        crate::model::write_config_async(own, bytes);
+        Ok(())
     }
 }

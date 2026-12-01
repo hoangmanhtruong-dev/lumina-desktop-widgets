@@ -1,23 +1,69 @@
-//! Windows System Media Transport Controls (SMTC) fallback client.
-//! Runs WinRT calls on a dedicated MTA thread; never blocks the UI thread.
+//! Windows System Media Transport Controls (SMTC) shared event-driven hub.
+//! Runs WinRT `TypedEventHandler` subscriptions on a dedicated MTA thread;
+//! decodes cover art and extracts dominant ambient colour off the UI thread,
+//! and wakes subscribed HWNDs via `PostMessageW` with 0% idle CPU polling.
 use sha2::{Digest, Sha256};
 use std::{
-    ffi::c_void,
+    collections::HashMap,
     fs,
-    mem::zeroed,
     path::{Path, PathBuf},
-    ptr::{null_mut, NonNull},
     sync::{
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
         Arc, Mutex,
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
+};
+use windows::{
+    Foundation::TypedEventHandler,
+    Media::{
+        Control::{
+            GlobalSystemMediaTransportControlsSession as Session,
+            GlobalSystemMediaTransportControlsSessionManager as Manager,
+            GlobalSystemMediaTransportControlsSessionPlaybackControls as PlaybackControls,
+            GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
+        },
+        MediaPlaybackAutoRepeatMode,
+    },
+    Storage::Streams::DataReader,
 };
 use windows_sys::Win32::{
-    Foundation::{FILETIME, S_OK},
+    Foundation::{FILETIME, HWND},
     System::SystemInformation::GetSystemTimeAsFileTime,
+    UI::WindowsAndMessaging::PostMessageW,
 };
+
+const ART_PX: u32 = 320;
+const MAX_THUMB_BYTES: u32 = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RepeatMode {
+    #[default]
+    None,
+    List,
+    Track,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionEntry {
+    pub id: String,
+    pub app_name: String,
+    pub title: String,
+    pub playing: bool,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedArt {
+    pub key: String,
+    pub width: u32,
+    pub height: u32,
+    /// Straight RGBA8 pixels ready for `Image::from_rgba`.
+    pub rgba: Vec<u8>,
+    /// Vibrant dominant colour as COLORREF (`0x00BBGGRR`).
+    pub accent_rgb: u32,
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SmtcState {
@@ -29,13 +75,20 @@ pub struct SmtcState {
     pub album: String,
     pub source_app: String,
     pub source_title: String,
+    pub session_id: String,
     pub position: f64,
     pub duration: f64,
     pub can_next: bool,
     pub can_previous: bool,
     pub can_seek: bool,
+    pub can_shuffle: bool,
+    pub shuffle: Option<bool>,
+    pub can_repeat: bool,
+    pub repeat_mode: RepeatMode,
+    pub sessions: Vec<SessionEntry>,
     pub art_url: Option<String>,
     pub art_file: Option<String>,
+    pub art_decoded: Option<Arc<DecodedArt>>,
 }
 
 pub fn friendly_source_name(id: &str) -> String {
@@ -44,7 +97,10 @@ pub fn friendly_source_name(id: &str) -> String {
         "Spotify".into()
     } else if lower.contains("vlc") {
         "VLC".into()
-    } else if lower.contains("zunemusic") || lower.contains("media.player") || lower.contains("wmplayer") {
+    } else if lower.contains("zunemusic")
+        || lower.contains("media.player")
+        || lower.contains("wmplayer")
+    {
         "Windows Media".into()
     } else if lower.contains("coccoc") {
         "Cốc Cốc".into()
@@ -89,16 +145,25 @@ pub fn friendly_source_name(id: &str) -> String {
 }
 
 pub enum SmtcCommand {
+    Refresh,
     Toggle,
     Next,
     Previous,
     Seek(f64),
+    SelectSession(Option<String>),
+    SetShuffle(bool),
+    CycleRepeat,
     Quit,
+}
+
+struct Subscriber {
+    tx: Sender<SmtcState>,
+    wake: Option<(isize, u32)>,
 }
 
 struct SharedHub {
     cmd_tx: Sender<SmtcCommand>,
-    subscribers: Arc<Mutex<Vec<Sender<SmtcState>>>>,
+    subscribers: Arc<Mutex<Vec<Subscriber>>>,
     last_state: Arc<Mutex<SmtcState>>,
 }
 
@@ -107,6 +172,8 @@ static SHARED_SMTC: Mutex<Option<SharedHub>> = Mutex::new(None);
 pub struct SmtcClient {
     tx: Sender<SmtcCommand>,
     pub updates: Receiver<SmtcState>,
+    sub_id: usize,
+    subscribers: Arc<Mutex<Vec<Subscriber>>>,
 }
 
 impl SmtcClient {
@@ -120,23 +187,34 @@ impl SmtcClient {
                         let _ = upd_tx.send(last.clone());
                     }
                 }
-                subs.push(upd_tx);
+                let sub_id = subs.len();
+                subs.push(Subscriber {
+                    tx: upd_tx,
+                    wake: None,
+                });
                 return Self {
                     tx: hub.cmd_tx.clone(),
                     updates: upd_rx,
+                    sub_id,
+                    subscribers: hub.subscribers.clone(),
                 };
             }
         }
         let (cmd_tx, cmd_rx) = mpsc::channel();
-        let subscribers = Arc::new(Mutex::new(vec![upd_tx]));
+        let subscribers = Arc::new(Mutex::new(vec![Subscriber {
+            tx: upd_tx,
+            wake: None,
+        }]));
         let last_state = Arc::new(Mutex::new(SmtcState::default()));
         let art_dir = root.join("config/native-music-player/art");
         let subs_bg = subscribers.clone();
         let last_bg = last_state.clone();
+        let wake_tx = cmd_tx.clone();
         let _ = thread::Builder::new()
             .name("lumen-smtc".into())
-            .spawn(move || worker_loop(art_dir, cmd_rx, subs_bg, last_bg));
+            .spawn(move || worker_loop(art_dir, cmd_rx, wake_tx, subs_bg, last_bg));
         let tx = cmd_tx.clone();
+        let subs_ret = subscribers.clone();
         *guard = Some(SharedHub {
             cmd_tx,
             subscribers,
@@ -145,6 +223,21 @@ impl SmtcClient {
         Self {
             tx,
             updates: upd_rx,
+            sub_id: 0,
+            subscribers: subs_ret,
+        }
+    }
+
+    /// Registers a Win32 HWND + WM_APP message to be woken immediately on every SMTC change.
+    pub fn attach_hwnd(&self, hwnd: HWND, msg: u32) {
+        if let Ok(mut subs) = self.subscribers.lock() {
+            if let Some(sub) = subs.get_mut(self.sub_id) {
+                sub.wake = if hwnd.is_null() {
+                    None
+                } else {
+                    Some((hwnd as isize, msg))
+                };
+            }
         }
     }
 
@@ -155,628 +248,152 @@ impl SmtcClient {
 
 impl Drop for SmtcClient {
     fn drop(&mut self) {
-        // Shared worker automatically exits when all subscriber channels disconnect.
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Guid {
-    data1: u32,
-    data2: u16,
-    data3: u16,
-    data4: [u8; 8],
-}
-
-impl Guid {
-    const fn new(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> Self {
-        Self {
-            data1: d1,
-            data2: d2,
-            data3: d3,
-            data4: d4,
-        }
-    }
-}
-
-type HString = *mut c_void;
-
-#[repr(C)]
-struct HStringHeader {
-    reserved: [u8; 24],
-}
-
-#[link(name = "runtimeobject")]
-extern "system" {
-    fn RoInitialize(init_type: u32) -> i32;
-    fn RoUninitialize();
-    fn RoGetActivationFactory(
-        activatable_class_id: HString,
-        iid: *const Guid,
-        factory: *mut *mut c_void,
-    ) -> i32;
-    fn WindowsCreateStringReference(
-        source_string: *const u16,
-        length: u32,
-        hstring_header: *mut HStringHeader,
-        string: *mut HString,
-    ) -> i32;
-    fn WindowsGetStringRawBuffer(string: HString, length: *mut u32) -> *const u16;
-    fn WindowsDeleteString(string: HString) -> i32;
-}
-
-const IID_ASYNC_INFO: Guid = Guid::new(0x0000_0036, 0x0000, 0x0000, [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]);
-const IID_SMTC_MANAGER_STATICS: Guid = Guid::new(0x2050_C4EE, 0x11A0, 0x57DE, [0xAE, 0xD7, 0xC9, 0x7C, 0x70, 0x33, 0x82, 0x45]);
-const IID_IINPUT_STREAM: Guid = Guid::new(0x905A_0FE2, 0xBC53, 0x11DF, [0x8C, 0x49, 0x00, 0x1E, 0x4F, 0xC6, 0x86, 0xDA]);
-const IID_IBUFFER: Guid = Guid::new(0x905A_0FE0, 0xBC53, 0x11DF, [0x8C, 0x49, 0x00, 0x1E, 0x4F, 0xC6, 0x86, 0xDA]);
-const IID_IBUFFER_FACTORY: Guid = Guid::new(0x71AF_914D, 0xC10F, 0x484B, [0xBC, 0x50, 0x14, 0xBC, 0x62, 0x3B, 0x3A, 0x27]);
-const IID_IBUFFER_BYTE_ACCESS: Guid = Guid::new(0x905A_0FEF, 0xBC53, 0x11DF, [0x8C, 0x49, 0x00, 0x1E, 0x4F, 0xC6, 0x86, 0xDA]);
-
-struct ComPtr(NonNull<c_void>);
-
-impl ComPtr {
-    unsafe fn from_raw(ptr: *mut c_void) -> Option<Self> {
-        NonNull::new(ptr).map(Self)
-    }
-
-    fn as_ptr(&self) -> *mut c_void {
-        self.0.as_ptr()
-    }
-
-    unsafe fn vtable(&self) -> *const *const usize {
-        *(self.0.as_ptr() as *const *const *const usize)
-    }
-
-    unsafe fn slot(&self, index: usize) -> *const usize {
-        *self.vtable().add(index)
-    }
-
-    unsafe fn qi(&self, iid: &Guid) -> Option<Self> {
-        type QueryInterfaceFn = unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
-        let func: QueryInterfaceFn = std::mem::transmute(self.slot(0));
-        let mut out = null_mut();
-        if func(self.as_ptr(), iid, &mut out) >= 0 {
-            Self::from_raw(out)
-        } else {
-            None
-        }
-    }
-}
-
-impl Clone for ComPtr {
-    fn clone(&self) -> Self {
-        unsafe {
-            type AddRefFn = unsafe extern "system" fn(*mut c_void) -> u32;
-            let func: AddRefFn = std::mem::transmute(self.slot(1));
-            func(self.as_ptr());
-            ComPtr(self.0)
-        }
-    }
-}
-
-impl Drop for ComPtr {
-    fn drop(&mut self) {
-        unsafe {
-            type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
-            let func: ReleaseFn = std::mem::transmute(self.slot(2));
-            func(self.as_ptr());
-        }
-    }
-}
-
-unsafe fn with_hstring<T>(utf16: &[u16], f: impl FnOnce(HString) -> T) -> Result<T, i32> {
-    let mut header: HStringHeader = zeroed();
-    let mut hs: HString = null_mut();
-    let len = utf16.iter().position(|&c| c == 0).unwrap_or(utf16.len()) as u32;
-    let hr = WindowsCreateStringReference(utf16.as_ptr(), len, &mut header, &mut hs);
-    if hr < 0 {
-        return Err(hr);
-    }
-    Ok(f(hs))
-}
-
-unsafe fn hstring_to_string(hs: HString) -> String {
-    if hs.is_null() {
-        return String::new();
-    }
-    let mut len = 0u32;
-    let ptr = WindowsGetStringRawBuffer(hs, &mut len);
-    let text = if !ptr.is_null() && len > 0 {
-        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len as usize))
-    } else {
-        String::new()
-    };
-    let _ = WindowsDeleteString(hs);
-    text
-}
-
-unsafe fn wait_async(op: &ComPtr) -> bool {
-    let Some(info) = op.qi(&IID_ASYNC_INFO) else {
-        return false;
-    };
-    type GetStatusFn = unsafe extern "system" fn(*mut c_void, *mut i32) -> i32;
-    let get_status: GetStatusFn = std::mem::transmute(info.slot(7));
-    let deadline = Instant::now() + Duration::from_millis(1500);
-    loop {
-        let mut status = 0i32;
-        if get_status(info.as_ptr(), &mut status) < 0 {
-            return false;
-        }
-        match status {
-            1 => return true,  // Completed
-            2 | 3 => return false, // Canceled / Error
-            _ => {
-                if Instant::now() >= deadline {
-                    return false;
-                }
-                thread::sleep(Duration::from_millis(2));
+        if let Ok(mut subs) = self.subscribers.lock() {
+            if let Some(sub) = subs.get_mut(self.sub_id) {
+                sub.wake = None;
             }
         }
     }
 }
 
-unsafe fn await_ptr_op(op: &ComPtr, results_slot: usize) -> Option<ComPtr> {
-    if !wait_async(op) {
-        return None;
-    }
-    type GetResultsFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
-    let get_results: GetResultsFn = std::mem::transmute(op.slot(results_slot));
-    let mut out = null_mut();
-    if get_results(op.as_ptr(), &mut out) >= 0 {
-        ComPtr::from_raw(out)
-    } else {
-        None
+struct Watched {
+    session: Session,
+    tokens: [i64; 3],
+}
+
+impl Watched {
+    fn unregister(&self) {
+        let _ = self.session.RemoveMediaPropertiesChanged(self.tokens[0]);
+        let _ = self.session.RemovePlaybackInfoChanged(self.tokens[1]);
+        let _ = self.session.RemoveTimelinePropertiesChanged(self.tokens[2]);
     }
 }
 
-unsafe fn await_bool_op(op: &ComPtr) -> bool {
-    if !wait_async(op) {
-        return false;
-    }
-    type GetResultsFn = unsafe extern "system" fn(*mut c_void, *mut u8) -> i32;
-    let get_results: GetResultsFn = std::mem::transmute(op.slot(8));
-    let mut out = 0u8;
-    get_results(op.as_ptr(), &mut out) >= 0 && out != 0
-}
-
-unsafe fn get_session_manager() -> Option<ComPtr> {
-    let class_id: Vec<u16> = "Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager\0"
-        .encode_utf16()
-        .collect();
-    let mut factory_ptr = null_mut();
-    let hr = with_hstring(&class_id, |hs| {
-        RoGetActivationFactory(hs, &IID_SMTC_MANAGER_STATICS, &mut factory_ptr)
-    })
-    .ok()?;
-    if hr < 0 {
-        return None;
-    }
-    let factory = ComPtr::from_raw(factory_ptr)?;
-    type RequestAsyncFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
-    let request_async: RequestAsyncFn = std::mem::transmute(factory.slot(6));
-    let mut op_ptr = null_mut();
-    if request_async(factory.as_ptr(), &mut op_ptr) < 0 {
-        return None;
-    }
-    let op = ComPtr::from_raw(op_ptr)?;
-    await_ptr_op(&op, 8)
-}
-
-unsafe fn get_current_session(manager: &ComPtr) -> Option<ComPtr> {
-    type GetCurrentSessionFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
-    let func: GetCurrentSessionFn = std::mem::transmute(manager.slot(6));
-    let mut ptr = null_mut();
-    if func(manager.as_ptr(), &mut ptr) < 0 {
-        return None;
-    }
-    ComPtr::from_raw(ptr)
-}
-
-unsafe fn get_sessions(manager: &ComPtr) -> Vec<ComPtr> {
-    type GetSessionsFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
-    let func: GetSessionsFn = std::mem::transmute(manager.slot(7));
-    let mut view_ptr = null_mut();
-    if func(manager.as_ptr(), &mut view_ptr) < 0 {
-        return Vec::new();
-    }
-    let Some(view) = ComPtr::from_raw(view_ptr) else {
-        return Vec::new();
-    };
-    type GetSizeFn = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
-    let get_size: GetSizeFn = std::mem::transmute(view.slot(7));
-    let mut size = 0u32;
-    if get_size(view.as_ptr(), &mut size) < 0 || size == 0 {
-        return Vec::new();
-    }
-    type GetAtFn = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
-    let get_at: GetAtFn = std::mem::transmute(view.slot(6));
-    let mut list = Vec::with_capacity(size as usize);
-    for i in 0..size {
-        let mut session_ptr = null_mut();
-        if get_at(view.as_ptr(), i, &mut session_ptr) >= 0 {
-            if let Some(session) = ComPtr::from_raw(session_ptr) {
-                list.push(session);
-            }
-        }
-    }
-    list
-}
-
-unsafe fn session_status(session: &ComPtr) -> i32 {
-    type GetPlaybackInfoFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
-    let get_pb: GetPlaybackInfoFn = std::mem::transmute(session.slot(9));
-    let mut pb_ptr = null_mut();
-    if get_pb(session.as_ptr(), &mut pb_ptr) < 0 {
-        return -1;
-    }
-    let Some(pb) = ComPtr::from_raw(pb_ptr) else {
-        return -1;
-    };
-    type GetStatusFn = unsafe extern "system" fn(*mut c_void, *mut i32) -> i32;
-    let get_status: GetStatusFn = std::mem::transmute(pb.slot(7));
-    let mut status = 0i32;
-    if get_status(pb.as_ptr(), &mut status) < 0 {
-        return -1;
-    }
-    status
-}
-
-unsafe fn session_app_id(session: &ComPtr) -> String {
-    type GetAppIdFn = unsafe extern "system" fn(*mut c_void, *mut HString) -> i32;
-    let get_app_id: GetAppIdFn = std::mem::transmute(session.slot(6));
-    let mut hs: HString = null_mut();
-    if get_app_id(session.as_ptr(), &mut hs) >= 0 {
-        hstring_to_string(hs)
-    } else {
-        String::new()
-    }
-}
-/// Browser tabs (YouTube in Cốc Cốc/Chrome) win ties with other players in
-/// the same state; a playing app still beats a paused tab.
 fn browser_bonus(app_id: &str) -> i32 {
     let lower = app_id.to_ascii_lowercase();
-    if lower.contains("coccoc") || lower.contains("chrome") {
+    if lower.contains("coccoc") || lower.contains("chrome") || lower.contains("msedge") {
         5
     } else {
         0
     }
 }
-unsafe fn session_score(session: &ComPtr, is_current: bool) -> i32 {
-    let status = session_status(session);
+
+fn session_score(session: &Session, app_id: &str, is_current: bool) -> i32 {
+    let status = session
+        .GetPlaybackInfo()
+        .and_then(|i| i.PlaybackStatus())
+        .ok();
     let base = match status {
-        4 | 2 => 100, // Playing or Changing
-        5 => 50,      // Paused with media
-        1 => 10,      // Opened
-        _ => 1,       // Stopped / Closed / None
+        Some(PlaybackStatus::Playing) | Some(PlaybackStatus::Changing) => 100,
+        Some(PlaybackStatus::Paused) => 50,
+        Some(PlaybackStatus::Opened) => 10,
+        _ => 1,
     };
-    base + browser_bonus(&session_app_id(session)) + if is_current { 2 } else { 0 }
-}
-
-unsafe fn get_best_session(manager: &ComPtr) -> Option<ComPtr> {
-    let current = get_current_session(manager);
-    let sessions = get_sessions(manager);
-    if sessions.is_empty() {
-        return current;
-    }
-    let mut best: Option<(i32, ComPtr)> = None;
-    if let Some(curr) = &current {
-        let score = session_score(curr, true);
-        best = Some((score, curr.clone()));
-    }
-    for session in &sessions {
-        let is_curr = current.as_ref().is_some_and(|c| c.as_ptr() == session.as_ptr());
-        let score = session_score(session, is_curr);
-        if best.as_ref().map_or(true, |(b, _)| score > *b) {
-            best = Some((score, session.clone()));
-        }
-    }
-    best.map(|(_, s)| s).or(current)
-}
-
-unsafe fn read_thumbnail_bytes(thumb_ref: &ComPtr) -> Option<Vec<u8>> {
-    type OpenReadAsyncFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
-    let open_read: OpenReadAsyncFn = std::mem::transmute(thumb_ref.slot(6));
-    let mut op_ptr = null_mut();
-    if open_read(thumb_ref.as_ptr(), &mut op_ptr) < 0 {
-        return None;
-    }
-    let op = ComPtr::from_raw(op_ptr)?;
-    let stream = await_ptr_op(&op, 8)?;
-    let input = stream.qi(&IID_IINPUT_STREAM)?;
-
-    let buf_class: Vec<u16> = "Windows.Storage.Streams.Buffer\0".encode_utf16().collect();
-    let mut factory_ptr = null_mut();
-    let hr = with_hstring(&buf_class, |hs| {
-        RoGetActivationFactory(hs, &IID_IBUFFER_FACTORY, &mut factory_ptr)
-    })
-    .ok()?;
-    if hr < 0 {
-        return None;
-    }
-    let factory = ComPtr::from_raw(factory_ptr)?;
-    type CreateBufFn = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
-    let create_buf: CreateBufFn = std::mem::transmute(factory.slot(6));
-    const CHUNK: u32 = 256 * 1024;
-    const MAX_BYTES: usize = 4 * 1024 * 1024;
-    let mut buf_ptr = null_mut();
-    if create_buf(factory.as_ptr(), CHUNK, &mut buf_ptr) < 0 {
-        return None;
-    }
-    let buffer = ComPtr::from_raw(buf_ptr)?;
-
-    type ReadAsyncFn = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, i32, *mut *mut c_void) -> i32;
-    let read_async: ReadAsyncFn = std::mem::transmute(input.slot(6));
-    type GetLengthFn = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
-    type BufferPtrFn = unsafe extern "system" fn(*mut c_void, *mut *mut u8) -> i32;
-
-    let mut result = Vec::new();
-    loop {
-        let mut read_op_ptr = null_mut();
-        if read_async(input.as_ptr(), buffer.as_ptr(), CHUNK, 0, &mut read_op_ptr) < 0 {
-            break;
-        }
-        let Some(read_op) = ComPtr::from_raw(read_op_ptr) else {
-            break;
-        };
-        let Some(filled) = await_ptr_op(&read_op, 10) else {
-            break;
-        };
-        let Some(ibuf) = filled.qi(&IID_IBUFFER) else {
-            break;
-        };
-        let get_len: GetLengthFn = std::mem::transmute(ibuf.slot(7));
-        let mut len = 0u32;
-        if get_len(ibuf.as_ptr(), &mut len) < 0 || len == 0 {
-            break;
-        }
-        let Some(access) = filled.qi(&IID_IBUFFER_BYTE_ACCESS) else {
-            break;
-        };
-        let get_ptr: BufferPtrFn = std::mem::transmute(access.slot(3));
-        let mut data = null_mut();
-        if get_ptr(access.as_ptr(), &mut data) < 0 || data.is_null() {
-            break;
-        }
-        if result.len() + len as usize > MAX_BYTES {
-            return None;
-        }
-        result.extend_from_slice(std::slice::from_raw_parts(data, len as usize));
-        if (len as u32) < CHUNK {
-            break;
-        }
-    }
-    if result.is_empty() {
-        None
-    } else {
-        Some(result)
-    }
+    base + browser_bonus(app_id) + if is_current { 2 } else { 0 }
 }
 
 fn cache_thumbnail(art_dir: &Path, bytes: &[u8]) -> Option<(String, String)> {
-    let hex = format!("{:x}", Sha256::digest(bytes));
-    if hex.len() != 64 {
+    if bytes.is_empty() {
         return None;
     }
-    let file = format!("{hex}.img");
-    let dest = art_dir.join(&file);
-    if dest.is_file() {
-        if let Ok(opened) = fs::OpenOptions::new().write(true).open(&dest) {
-            let _ = opened.set_modified(std::time::SystemTime::now());
+    let _ = fs::create_dir_all(art_dir);
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let hash = format!("{:x}", hasher.finalize());
+    let file_name = format!("{hash}.img");
+    let path = art_dir.join(&file_name);
+    if !path.is_file() {
+        let tmp = art_dir.join(format!("{hash}.tmp"));
+        if fs::write(&tmp, bytes).is_ok() {
+            if fs::rename(&tmp, &path).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
         }
-    } else {
-        fs::create_dir_all(art_dir).ok()?;
-        let tmp = art_dir.join(format!("{file}.tmp"));
-        fs::write(&tmp, bytes).ok()?;
-        fs::rename(&tmp, &dest).ok()?;
-        super::session::prune_art_dir(art_dir, super::session::MAX_ART_FILES);
+        crate::music::session::prune_art_dir(art_dir, crate::music::session::MAX_ART_FILES);
     }
-    Some((format!("smtc:{hex}"), file))
+    Some((format!("smtc:{hash}"), file_name))
 }
 
-unsafe fn poll_session(
-    session: &ComPtr,
-    art_dir: &Path,
-    cached_key: &mut String,
-    cached_art: &mut Option<(String, String)>,
-    timeline_start: &mut i64,
-) -> Option<SmtcState> {
-    // 1. PlaybackInfo & Controls (slots: get_PlaybackInfo = 9)
-    type GetPlaybackInfoFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
-    let get_pb: GetPlaybackInfoFn = std::mem::transmute(session.slot(9));
-    let mut pb_ptr = null_mut();
-    if get_pb(session.as_ptr(), &mut pb_ptr) < 0 {
-        return None;
-    }
-    let pb = ComPtr::from_raw(pb_ptr)?;
-    type GetControlsFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
-    type GetStatusFn = unsafe extern "system" fn(*mut c_void, *mut i32) -> i32;
-    let get_controls: GetControlsFn = std::mem::transmute(pb.slot(6));
-    let get_status: GetStatusFn = std::mem::transmute(pb.slot(7));
-    let mut status = 0i32;
-    let _ = get_status(pb.as_ptr(), &mut status);
-    let playing = status == 4;
-
-    let mut ctrl_ptr = null_mut();
-    let (mut can_next, mut can_prev, mut can_seek) = (false, false, false);
-    if get_controls(pb.as_ptr(), &mut ctrl_ptr) >= 0 {
-        if let Some(ctrl) = ComPtr::from_raw(ctrl_ptr) {
-            type GetBoolFn = unsafe extern "system" fn(*mut c_void, *mut u8) -> i32;
-            let mut b = 0u8;
-            let get_next: GetBoolFn = std::mem::transmute(ctrl.slot(12));
-            if get_next(ctrl.as_ptr(), &mut b) >= 0 {
-                can_next = b != 0;
-            }
-            let get_prev: GetBoolFn = std::mem::transmute(ctrl.slot(13));
-            if get_prev(ctrl.as_ptr(), &mut b) >= 0 {
-                can_prev = b != 0;
-            }
-            let get_seek: GetBoolFn = std::mem::transmute(ctrl.slot(20));
-            if get_seek(ctrl.as_ptr(), &mut b) >= 0 {
-                can_seek = b != 0;
-            }
-        }
-    }
-
-    // 2. TimelineProperties (slot 8)
-    type GetTimelineFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
-    let get_tl: GetTimelineFn = std::mem::transmute(session.slot(8));
-    let mut tl_ptr = null_mut();
-    let (mut position, mut duration) = (0.0f64, 0.0f64);
-    if get_tl(session.as_ptr(), &mut tl_ptr) >= 0 {
-        if let Some(tl) = ComPtr::from_raw(tl_ptr) {
-            type GetI64Fn = unsafe extern "system" fn(*mut c_void, *mut i64) -> i32;
-            let (mut start, mut end, mut pos, mut last_upd) = (0i64, 0i64, 0i64, 0i64);
-            let get_start: GetI64Fn = std::mem::transmute(tl.slot(6));
-            let get_end: GetI64Fn = std::mem::transmute(tl.slot(7));
-            let get_pos: GetI64Fn = std::mem::transmute(tl.slot(10));
-            let get_upd: GetI64Fn = std::mem::transmute(tl.slot(11));
-            let _ = get_start(tl.as_ptr(), &mut start);
-            let _ = get_end(tl.as_ptr(), &mut end);
-            let _ = get_pos(tl.as_ptr(), &mut pos);
-            let _ = get_upd(tl.as_ptr(), &mut last_upd);
-            *timeline_start = start;
-            duration = ((end - start).max(0) as f64) / 10_000_000.0;
-            let mut extrapolated = pos - start;
-            if playing && last_upd > 0 {
-                let mut ft: FILETIME = zeroed();
-                GetSystemTimeAsFileTime(&mut ft);
-                let now = ((ft.dwHighDateTime as i64) << 32) | (ft.dwLowDateTime as i64);
-                let delta = (now - last_upd).clamp(0, 86_400 * 10_000_000);
-                extrapolated += delta;
-            }
-            position = (extrapolated.max(0) as f64 / 10_000_000.0).min(duration.max(0.0));
-        }
-    }
-
-    // 3. MediaProperties (slot 7 -> TryGetMediaPropertiesAsync)
-    type TryGetPropsFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
-    let try_props: TryGetPropsFn = std::mem::transmute(session.slot(7));
-    let mut op_ptr = null_mut();
-    if try_props(session.as_ptr(), &mut op_ptr) < 0 {
-        return None;
-    }
-    let op = ComPtr::from_raw(op_ptr)?;
-    let props = await_ptr_op(&op, 8)?;
-    type GetHStringFn = unsafe extern "system" fn(*mut c_void, *mut HString) -> i32;
-    let mut hs: HString = null_mut();
-    let get_title: GetHStringFn = std::mem::transmute(props.slot(6));
-    let title = if get_title(props.as_ptr(), &mut hs) >= 0 {
-        hstring_to_string(hs)
-    } else {
-        String::new()
-    };
-    hs = null_mut();
-    let get_artist: GetHStringFn = std::mem::transmute(props.slot(9));
-    let artist = if get_artist(props.as_ptr(), &mut hs) >= 0 {
-        hstring_to_string(hs)
-    } else {
-        String::new()
-    };
-    hs = null_mut();
-    let get_album: GetHStringFn = std::mem::transmute(props.slot(10));
-    let album = if get_album(props.as_ptr(), &mut hs) >= 0 {
-        hstring_to_string(hs)
-    } else {
-        String::new()
-    };
-
-    // 4. Source App Id (slot 6 on session)
-    type GetAppIdFn = unsafe extern "system" fn(*mut c_void, *mut HString) -> i32;
-    let get_app_id: GetAppIdFn = std::mem::transmute(session.slot(6));
-    let mut app_hs: HString = null_mut();
-    let raw_app_id = if get_app_id(session.as_ptr(), &mut app_hs) >= 0 {
-        hstring_to_string(app_hs)
-    } else {
-        String::new()
-    };
-    let source_app = friendly_source_name(&raw_app_id);
-
-    let key = format!("{raw_app_id}\0{title}\0{artist}\0{album}");
-    if key != *cached_key {
-        *cached_key = key;
-        *cached_art = None;
-        type GetThumbFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
-        let get_thumb: GetThumbFn = std::mem::transmute(props.slot(15));
-        let mut thumb_ptr = null_mut();
-        if get_thumb(props.as_ptr(), &mut thumb_ptr) >= 0 {
-            if let Some(thumb_ref) = ComPtr::from_raw(thumb_ptr) {
-                if let Some(bytes) = read_thumbnail_bytes(&thumb_ref) {
-                    *cached_art = cache_thumbnail(art_dir, &bytes);
-                }
-            }
-        }
-    }
-
-    let (title, artist) = if title.is_empty() && !artist.is_empty() {
-        (artist.clone(), String::new())
-    } else if title.is_empty() && playing {
-        (
-            if !source_app.is_empty() {
-                format!("{source_app} Audio")
-            } else {
-                "Media Track".into()
-            },
-            artist,
-        )
-    } else {
-        (title, artist)
-    };
-
-    let (art_url, art_file) = match cached_art {
-        Some((u, f)) => (Some(u.clone()), Some(f.clone())),
-        None => (None, None),
-    };
-
-    Some(SmtcState {
-        has_session: true,
-        available: !title.is_empty() || playing,
-        playing,
-        title,
-        artist,
-        album,
-        source_app,
-        source_title: raw_app_id,
-        position,
-        duration,
-        can_next,
-        can_previous: can_prev,
-        can_seek: (can_seek || duration > 0.0) && duration > 0.0,
-        art_url,
-        art_file,
-    })
+/// Decodes cover art to a crisp square `ART_PX × ART_PX` RGBA8 buffer and
+/// extracts a vibrant dominant colour (COLORREF `0x00BBGGRR`) for Ambient Glow.
+pub fn decode_art_and_accent(key: &str, bytes: &[u8]) -> Option<Arc<DecodedArt>> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let square = img
+        .resize_to_fill(ART_PX, ART_PX, image::imageops::FilterType::Triangle)
+        .to_rgba8();
+    let accent_rgb = extract_vibrant_accent(&square);
+    Some(Arc::new(DecodedArt {
+        key: key.to_owned(),
+        width: square.width(),
+        height: square.height(),
+        rgba: square.into_raw(),
+        accent_rgb,
+    }))
 }
 
-unsafe fn run_command(session: &ComPtr, cmd: &SmtcCommand, timeline_start: i64) {
-    type ActionOpFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
-    let slot = match cmd {
-        SmtcCommand::Toggle => 20,   // TryTogglePlayPauseAsync
-        SmtcCommand::Next => 16,     // TrySkipNextAsync
-        SmtcCommand::Previous => 17, // TrySkipPreviousAsync
-        SmtcCommand::Seek(sec) => {
-            type SeekFn = unsafe extern "system" fn(*mut c_void, i64, *mut *mut c_void) -> i32;
-            let seek_fn: SeekFn = std::mem::transmute(session.slot(24));
-            let target = timeline_start + (sec.max(0.0) * 10_000_000.0) as i64;
-            let mut op_ptr = null_mut();
-            if seek_fn(session.as_ptr(), target, &mut op_ptr) >= 0 {
-                if let Some(op) = ComPtr::from_raw(op_ptr) {
-                    let _ = await_bool_op(&op);
-                }
+fn extract_vibrant_accent(img: &image::RgbaImage) -> u32 {
+    let mut best_score = 0.0_f32;
+    let mut best_rgb = [96u8, 128u8, 196u8];
+    let (mut sum_r, mut sum_g, mut sum_b, mut count) = (0u64, 0u64, 0u64, 0u64);
+    let step = (img.width() / 24).max(1);
+    for y in (0..img.height()).step_by(step as usize) {
+        for x in (0..img.width()).step_by(step as usize) {
+            let p = img.get_pixel(x, y);
+            let (r, g, b) = (p[0], p[1], p[2]);
+            sum_r += r as u64;
+            sum_g += g as u64;
+            sum_b += b as u64;
+            count += 1;
+            let rf = r as f32 / 255.;
+            let gf = g as f32 / 255.;
+            let bf = b as f32 / 255.;
+            let max = rf.max(gf).max(bf);
+            let min = rf.min(gf).min(bf);
+            let sat = if max > 0.01 { (max - min) / max } else { 0. };
+            let lum = 0.2126 * rf + 0.7152 * gf + 0.0722 * bf;
+            // Favor saturated mid-bright hues for rich Apple/YouTube Music ambient glow.
+            let lum_weight = 1.0 - ((lum - 0.52).abs() * 1.9).min(1.0);
+            let score = sat * sat * 0.75 + lum_weight * 0.35;
+            if score > best_score && sat > 0.18 && lum > 0.14 && lum < 0.88 {
+                best_score = score;
+                best_rgb = [r, g, b];
             }
-            return;
-        }
-        SmtcCommand::Quit => return,
-    };
-    let func: ActionOpFn = std::mem::transmute(session.slot(slot));
-    let mut op_ptr = null_mut();
-    if func(session.as_ptr(), &mut op_ptr) >= 0 {
-        if let Some(op) = ComPtr::from_raw(op_ptr) {
-            let _ = await_bool_op(&op);
         }
     }
+    let [r, g, b] = if best_score > 0.22 {
+        best_rgb
+    } else if count > 0 {
+        [
+            (sum_r / count) as u8,
+            (sum_g / count) as u8,
+            (sum_b / count) as u8,
+        ]
+    } else {
+        best_rgb
+    };
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+fn read_thumbnail_bytes(session: &Session) -> Option<Vec<u8>> {
+    let props = session.TryGetMediaPropertiesAsync().and_then(|op| op.join()).ok()?;
+    let reference = props.Thumbnail().ok()?;
+    let stream = reference.OpenReadAsync().and_then(|op| op.join()).ok()?;
+    let size = u32::try_from(stream.Size().ok()?).ok()?.min(MAX_THUMB_BYTES);
+    if size == 0 {
+        return None;
+    }
+    let reader = DataReader::CreateDataReader(&stream).ok()?;
+    let loaded = reader.LoadAsync(size).and_then(|op| op.join()).ok()?;
+    if loaded == 0 {
+        return None;
+    }
+    let mut bytes = vec![0u8; loaded as usize];
+    reader.ReadBytes(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 fn broadcast_state(
-    subscribers: &Arc<Mutex<Vec<Sender<SmtcState>>>>,
+    subscribers: &Arc<Mutex<Vec<Subscriber>>>,
     last_state: &Arc<Mutex<SmtcState>>,
     state: SmtcState,
 ) -> bool {
@@ -784,108 +401,445 @@ fn broadcast_state(
         *last = state.clone();
     }
     if let Ok(mut subs) = subscribers.lock() {
-        subs.retain(|tx| tx.send(state.clone()).is_ok());
-        !subs.is_empty()
+        let mut wake_list = Vec::new();
+        subs.retain(|sub| {
+            let ok = sub.tx.send(state.clone()).is_ok();
+            if ok {
+                if let Some(w) = sub.wake {
+                    wake_list.push(w);
+                }
+            }
+            ok
+        });
+        let alive = !subs.is_empty();
+        drop(subs);
+        for (hwnd_raw, msg) in wake_list {
+            let hwnd = hwnd_raw as HWND;
+            if !hwnd.is_null() {
+                unsafe { PostMessageW(hwnd, msg, 0, 0) };
+            }
+        }
+        alive
     } else {
         false
     }
 }
 
+struct ArtCacheEntry {
+    url: String,
+    file: String,
+    decoded: Option<Arc<DecodedArt>>,
+}
+
+fn collect_state(
+    manager: &Manager,
+    art_dir: &Path,
+    watched: &mut Vec<(String, Watched)>,
+    notify: &(impl Fn() + Clone + Send + Sync + 'static),
+    pinned_id: &mut Option<String>,
+    art_cache: &mut HashMap<String, Option<ArtCacheEntry>>,
+    timeline_start: &mut i64,
+) -> (SmtcState, Option<Session>) {
+    let sessions: Vec<Session> = manager
+        .GetSessions()
+        .map(|list| list.into_iter().collect())
+        .unwrap_or_default();
+    let ids: Vec<String> = sessions
+        .iter()
+        .map(|s| s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default())
+        .collect();
+
+    // Re-subscribe to per-session WinRT events only when the session list changes.
+    if watched.len() != ids.len() || watched.iter().zip(&ids).any(|((k, _), id)| k != id) {
+        for (_, w) in watched.iter() {
+            w.unregister();
+        }
+        watched.clear();
+        for (session, id) in sessions.iter().zip(&ids) {
+            let (a, b, c) = (notify.clone(), notify.clone(), notify.clone());
+            let tokens = [
+                session
+                    .MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                        a();
+                        Ok(())
+                    }))
+                    .unwrap_or_default(),
+                session
+                    .PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
+                        b();
+                        Ok(())
+                    }))
+                    .unwrap_or_default(),
+                session
+                    .TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                        c();
+                        Ok(())
+                    }))
+                    .unwrap_or_default(),
+            ];
+            watched.push((
+                id.clone(),
+                Watched {
+                    session: session.clone(),
+                    tokens,
+                },
+            ));
+        }
+    }
+
+    if sessions.is_empty() {
+        *pinned_id = None;
+        return (SmtcState::default(), None);
+    }
+
+    let current_id = manager
+        .GetCurrentSession()
+        .and_then(|s| s.SourceAppUserModelId())
+        .map(|h| h.to_string())
+        .ok();
+
+    // Clear pinned session if that app closed.
+    if let Some(pin) = pinned_id.as_deref() {
+        if !ids.iter().any(|id| id == pin) {
+            *pinned_id = None;
+        }
+    }
+
+    // Pick best session: pinned -> highest score (Playing > Paused, browser tiebreak).
+    let chosen_idx = pinned_id
+        .as_deref()
+        .and_then(|pin| ids.iter().position(|id| id == pin))
+        .unwrap_or_else(|| {
+            sessions
+                .iter()
+                .zip(&ids)
+                .enumerate()
+                .max_by_key(|(_, (s, id))| {
+                    let is_curr = current_id.as_deref() == Some(id.as_str());
+                    session_score(s, id, is_curr)
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        });
+
+    // Build compact session list for Source Switcher Pill.
+    let mut entries = Vec::with_capacity(sessions.len());
+    for (idx, (s, id)) in sessions.iter().zip(&ids).enumerate() {
+        let title = s
+            .TryGetMediaPropertiesAsync()
+            .and_then(|op| op.join())
+            .ok()
+            .and_then(|p| p.Title().ok())
+            .map(|h| h.to_string())
+            .unwrap_or_default();
+        let playing = s
+            .GetPlaybackInfo()
+            .and_then(|i| i.PlaybackStatus())
+            .is_ok_and(|st| st == PlaybackStatus::Playing);
+        entries.push(SessionEntry {
+            id: id.clone(),
+            app_name: friendly_source_name(id),
+            title,
+            playing,
+            selected: idx == chosen_idx,
+        });
+    }
+
+    let session = &sessions[chosen_idx];
+    let session_id = ids[chosen_idx].clone();
+    let props = session.TryGetMediaPropertiesAsync().and_then(|op| op.join()).ok();
+    let (title, artist, album) = props
+        .as_ref()
+        .map(|p| {
+            let title = p.Title().map(|h| h.to_string()).unwrap_or_default();
+            let artist = p
+                .Artist()
+                .map(|h| h.to_string())
+                .ok()
+                .filter(|a| !a.is_empty())
+                .or_else(|| p.AlbumArtist().map(|h| h.to_string()).ok())
+                .unwrap_or_default();
+            let album = p.AlbumTitle().map(|h| h.to_string()).unwrap_or_default();
+            (title, artist, album)
+        })
+        .unwrap_or_default();
+
+    let info = session.GetPlaybackInfo().ok();
+    let status = info.as_ref().and_then(|i| i.PlaybackStatus().ok());
+    let playing = status == Some(PlaybackStatus::Playing);
+    let available = matches!(
+        status,
+        Some(PlaybackStatus::Playing | PlaybackStatus::Paused | PlaybackStatus::Changing | PlaybackStatus::Opened)
+    ) || !title.is_empty();
+
+    let controls = info.as_ref().and_then(|i| i.Controls().ok());
+    let flag = |f: &dyn Fn(&PlaybackControls) -> windows::core::Result<bool>| {
+        controls.as_ref().and_then(|c| f(c).ok()).unwrap_or(false)
+    };
+    let can_next = flag(&|c| c.IsNextEnabled());
+    let can_previous = flag(&|c| c.IsPreviousEnabled());
+    let can_seek = flag(&|c| c.IsPlaybackPositionEnabled());
+    let can_shuffle = flag(&|c| c.IsShuffleEnabled());
+    let can_repeat = flag(&|c| c.IsRepeatEnabled());
+
+    let shuffle = info
+        .as_ref()
+        .and_then(|i| i.IsShuffleActive().ok())
+        .and_then(|v| v.GetBoolean().ok());
+    let repeat_mode = info
+        .as_ref()
+        .and_then(|i| i.AutoRepeatMode().ok())
+        .and_then(|v| v.GetInt32().ok())
+        .map(|v| match MediaPlaybackAutoRepeatMode(v) {
+            MediaPlaybackAutoRepeatMode::Track => RepeatMode::Track,
+            MediaPlaybackAutoRepeatMode::List => RepeatMode::List,
+            _ => RepeatMode::None,
+        })
+        .unwrap_or(RepeatMode::None);
+
+    let (mut position, mut duration) = (0.0, 0.0);
+    *timeline_start = 0;
+    if let Ok(t) = session.GetTimelineProperties() {
+        let start_ticks = t.StartTime().map(|d| d.Duration).unwrap_or(0);
+        let end_ticks = t.EndTime().map(|d| d.Duration).unwrap_or(0);
+        let pos_ticks = t.Position().map(|d| d.Duration).unwrap_or(0);
+        *timeline_start = start_ticks;
+        position = ((pos_ticks - start_ticks) as f64 / 1e7).max(0.0);
+        duration = ((end_ticks - start_ticks) as f64 / 1e7).max(0.0);
+        if playing {
+            if let Ok(updated) = t.LastUpdatedTime() {
+                let mut now = FILETIME {
+                    dwLowDateTime: 0,
+                    dwHighDateTime: 0,
+                };
+                unsafe { GetSystemTimeAsFileTime(&mut now) };
+                let now_ticks = ((now.dwHighDateTime as i64) << 32) | (now.dwLowDateTime as u32 as i64);
+                let behind = (now_ticks - updated.UniversalTime) as f64 / 1e7;
+                if updated.UniversalTime > 0 && (0.0..3600.0).contains(&behind) {
+                    position += behind;
+                }
+            }
+        }
+        if duration > 0.0 {
+            position = position.clamp(0.0, duration);
+        }
+    }
+
+    // Decode & cache cover art once per track key (100% on this background thread).
+    let track_key = format!("{session_id}\u{1}{title}\u{1}{artist}");
+    if !title.is_empty() && !art_cache.contains_key(&track_key) {
+        let entry = read_thumbnail_bytes(session).and_then(|bytes| {
+            let (url, file) = cache_thumbnail(art_dir, &bytes)?;
+            let decoded = decode_art_and_accent(&url, &bytes);
+            Some(ArtCacheEntry { url, file, decoded })
+        });
+        if art_cache.len() >= 12 {
+            art_cache.clear();
+        }
+        art_cache.insert(track_key.clone(), entry);
+    }
+    let (art_url, art_file, art_decoded) = match art_cache.get(&track_key).and_then(|e| e.as_ref()) {
+        Some(e) => (Some(e.url.clone()), Some(e.file.clone()), e.decoded.clone()),
+        None => (None, None, None),
+    };
+
+    let state = SmtcState {
+        has_session: true,
+        available,
+        playing,
+        title,
+        artist,
+        album,
+        source_app: friendly_source_name(&session_id),
+        source_title: session_id.clone(),
+        session_id,
+        position,
+        duration,
+        can_next,
+        can_previous,
+        can_seek,
+        can_shuffle,
+        shuffle,
+        can_repeat,
+        repeat_mode,
+        sessions: entries,
+        art_url,
+        art_file,
+        art_decoded,
+    };
+    (state, Some(session.clone()))
+}
+
 fn worker_loop(
     art_dir: PathBuf,
     cmd_rx: Receiver<SmtcCommand>,
-    subscribers: Arc<Mutex<Vec<Sender<SmtcState>>>>,
+    wake_tx: Sender<SmtcCommand>,
+    subscribers: Arc<Mutex<Vec<Subscriber>>>,
     last_state: Arc<Mutex<SmtcState>>,
 ) {
-    unsafe {
-        let ro_ok = RoInitialize(1) >= 0; // RO_INIT_MULTITHREADED
-        let mut manager = get_session_manager();
-        let mut cached_key = String::new();
-        let mut cached_art: Option<(String, String)> = None;
-        let mut timeline_start = 0i64;
-        let mut last_had_session = false;
-        let mut last_playing = false;
-        let mut ran_cmd = false;
+    use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+    let ro_ok = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
 
-        'outer: loop {
-            if manager.is_none() {
-                manager = get_session_manager();
+    let dirty = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new(Mutex::new(wake_tx));
+    let notify = {
+        let dirty = dirty.clone();
+        move || {
+            if !dirty.swap(true, Ordering::AcqRel) {
+                if let Ok(tx) = wake.lock() {
+                    let _ = tx.send(SmtcCommand::Refresh);
+                }
             }
-            while let Ok(cmd) = cmd_rx.try_recv() {
-                if matches!(cmd, SmtcCommand::Quit) {
+        }
+    };
+
+    let mut manager = Manager::RequestAsync().and_then(|op| op.join()).ok();
+    let mut manager_tokens: Vec<(bool, i64)> = Vec::new();
+    if let Some(mgr) = &manager {
+        let n = notify.clone();
+        if let Ok(t) = mgr.SessionsChanged(&TypedEventHandler::new(move |_, _| {
+            n();
+            Ok(())
+        })) {
+            manager_tokens.push((true, t));
+        }
+        let n = notify.clone();
+        if let Ok(t) = mgr.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+            n();
+            Ok(())
+        })) {
+            manager_tokens.push((false, t));
+        }
+    }
+
+    let mut watched: Vec<(String, Watched)> = Vec::new();
+    let mut pinned_id: Option<String> = None;
+    let mut art_cache: HashMap<String, Option<ArtCacheEntry>> = HashMap::new();
+    let mut timeline_start = 0i64;
+    let mut active_session: Option<Session> = None;
+    let mut last_published: Option<SmtcState> = None;
+
+    'outer: loop {
+        dirty.store(false, Ordering::Release);
+        if manager.is_none() {
+            manager = Manager::RequestAsync().and_then(|op| op.join()).ok();
+        }
+        if let Some(mgr) = &manager {
+            let (state, session) = collect_state(
+                mgr,
+                &art_dir,
+                &mut watched,
+                &notify,
+                &mut pinned_id,
+                &mut art_cache,
+                &mut timeline_start,
+            );
+            active_session = session;
+            let changed = last_published.as_ref() != Some(&state);
+            if changed {
+                last_published = Some(state.clone());
+                if !broadcast_state(&subscribers, &last_state, state) {
                     break 'outer;
                 }
-                if let Some(mgr) = &manager {
-                    if let Some(session) = get_best_session(mgr) {
-                        run_command(&session, &cmd, timeline_start);
-                        ran_cmd = true;
-                    }
-                }
             }
+        }
 
-            if let Some(mgr) = &manager {
-                if let Some(session) = get_best_session(mgr) {
-                    if let Some(state) = poll_session(
-                        &session,
-                        &art_dir,
-                        &mut cached_key,
-                        &mut cached_art,
-                        &mut timeline_start,
-                    ) {
-                        last_had_session = true;
-                        last_playing = state.playing;
-                        if !broadcast_state(&subscribers, &last_state, state) {
-                            break 'outer;
-                        }
-                    }
-                } else if last_had_session || ran_cmd {
-                    last_had_session = false;
-                    last_playing = false;
-                    cached_key.clear();
-                    cached_art = None;
-                    if !broadcast_state(&subscribers, &last_state, SmtcState::default()) {
-                        break 'outer;
-                    }
-                }
+        // Sleep completely until Windows fires a WinRT event or the UI sends a command!
+        // (Zero polling when idle; tiny 2s fallback only if manager failed to initialize.)
+        let cmd = if manager.is_some() {
+            match cmd_rx.recv() {
+                Ok(c) => c,
+                Err(_) => break 'outer,
             }
-
-            let had_cmd = ran_cmd;
-            ran_cmd = false;
-            let wait_ms = if had_cmd {
-                80
-            } else if last_playing {
-                450
-            } else {
-                1500
-            };
-
-            match cmd_rx.recv_timeout(Duration::from_millis(wait_ms)) {
-                Ok(SmtcCommand::Quit) => break 'outer,
-                Ok(cmd) => {
-                    if let Some(mgr) = &manager {
-                        if let Some(session) = get_best_session(mgr) {
-                            run_command(&session, &cmd, timeline_start);
-                            ran_cmd = true;
-                        }
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+        } else {
+            match cmd_rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(c) => c,
+                Err(mpsc::RecvTimeoutError::Timeout) => SmtcCommand::Refresh,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break 'outer,
             }
-        }
+        };
 
-        if let Ok(mut guard) = SHARED_SMTC.lock() {
-            if let Some(hub) = guard.as_ref() {
-                if Arc::ptr_eq(&hub.subscribers, &subscribers) {
-                    *guard = None;
+        // Drain burst of commands, keeping the latest seek/session choice.
+        let mut cmds = vec![cmd];
+        while let Ok(more) = cmd_rx.try_recv() {
+            cmds.push(more);
+        }
+        for c in cmds {
+            match c {
+                SmtcCommand::Quit => break 'outer,
+                SmtcCommand::Refresh => {}
+                SmtcCommand::SelectSession(id) => {
+                    pinned_id = id;
+                    last_published = None;
+                }
+                SmtcCommand::Toggle => {
+                    if let Some(s) = &active_session {
+                        let _ = s.TryTogglePlayPauseAsync().and_then(|op| op.join());
+                    }
+                }
+                SmtcCommand::Next => {
+                    if let Some(s) = &active_session {
+                        let _ = s.TrySkipNextAsync().and_then(|op| op.join());
+                    }
+                }
+                SmtcCommand::Previous => {
+                    if let Some(s) = &active_session {
+                        let _ = s.TrySkipPreviousAsync().and_then(|op| op.join());
+                    }
+                }
+                SmtcCommand::Seek(seconds) => {
+                    if let Some(s) = &active_session {
+                        let ticks = timeline_start + (seconds.max(0.0) * 1e7) as i64;
+                        let _ = s.TryChangePlaybackPositionAsync(ticks).and_then(|op| op.join());
+                    }
+                }
+                SmtcCommand::SetShuffle(active) => {
+                    if let Some(s) = &active_session {
+                        let _ = s.TryChangeShuffleActiveAsync(active).and_then(|op| op.join());
+                    }
+                }
+                SmtcCommand::CycleRepeat => {
+                    if let Some(s) = &active_session {
+                        let current = last_published
+                            .as_ref()
+                            .map(|st| st.repeat_mode)
+                            .unwrap_or(RepeatMode::None);
+                        let next = match current {
+                            RepeatMode::None => MediaPlaybackAutoRepeatMode::List,
+                            RepeatMode::List => MediaPlaybackAutoRepeatMode::Track,
+                            RepeatMode::Track => MediaPlaybackAutoRepeatMode::None,
+                        };
+                        let _ = s.TryChangeAutoRepeatModeAsync(next).and_then(|op| op.join());
+                    }
                 }
             }
         }
-        drop(manager);
-        if ro_ok {
-            let _ = S_OK;
-            RoUninitialize();
+    }
+
+    for (_, w) in &watched {
+        w.unregister();
+    }
+    if let Some(mgr) = &manager {
+        for (is_sessions, token) in manager_tokens {
+            let _ = if is_sessions {
+                mgr.RemoveSessionsChanged(token)
+            } else {
+                mgr.RemoveCurrentSessionChanged(token)
+            };
         }
+    }
+    if let Ok(mut guard) = SHARED_SMTC.lock() {
+        if let Some(hub) = guard.as_ref() {
+            if Arc::ptr_eq(&hub.subscribers, &subscribers) {
+                *guard = None;
+            }
+        }
+    }
+    drop(watched);
+    drop(active_session);
+    drop(manager);
+    if ro_ok {
+        unsafe { RoUninitialize() };
     }
 }
 
@@ -896,11 +850,20 @@ mod tests {
     #[test]
     fn friendly_source_name_identifies_major_players() {
         assert_eq!(friendly_source_name("Spotify.exe"), "Spotify");
-        assert_eq!(friendly_source_name("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"), "Spotify");
+        assert_eq!(
+            friendly_source_name("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"),
+            "Spotify"
+        );
         assert_eq!(friendly_source_name("vlc.exe"), "VLC");
         assert_eq!(friendly_source_name("VideoLAN.VLC_677xaught..."), "VLC");
-        assert_eq!(friendly_source_name("Microsoft.Media.Player_8wekyb3d8bbwe!App"), "Windows Media");
-        assert_eq!(friendly_source_name("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"), "Windows Media");
+        assert_eq!(
+            friendly_source_name("Microsoft.Media.Player_8wekyb3d8bbwe!App"),
+            "Windows Media"
+        );
+        assert_eq!(
+            friendly_source_name("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"),
+            "Windows Media"
+        );
         assert_eq!(friendly_source_name("wmplayer.exe"), "Windows Media");
         assert_eq!(friendly_source_name("Google.Chrome.123"), "Chrome");
         assert_eq!(friendly_source_name("msedge.exe"), "Edge");
@@ -913,9 +876,18 @@ mod tests {
         assert_eq!(friendly_source_name("AIMP.exe"), "AIMP");
         assert_eq!(friendly_source_name("winamp.exe"), "Winamp");
         assert_eq!(friendly_source_name("custom_player.exe"), "custom_player");
-        assert_eq!(friendly_source_name(r"C:\Program Files\VideoLAN\VLC\vlc.exe"), "VLC");
-        assert_eq!(friendly_source_name(r"D:\Tools\AudioPlayer\my_player.exe"), "my_player");
-        assert_eq!(friendly_source_name(r"C:\Users\admin\AppData\Local\Spotify\Spotify.exe"), "Spotify");
+        assert_eq!(
+            friendly_source_name(r"C:\Program Files\VideoLAN\VLC\vlc.exe"),
+            "VLC"
+        );
+        assert_eq!(
+            friendly_source_name(r"D:\Tools\AudioPlayer\my_player.exe"),
+            "my_player"
+        );
+        assert_eq!(
+            friendly_source_name(r"C:\Users\admin\AppData\Local\Spotify\Spotify.exe"),
+            "Spotify"
+        );
         assert_eq!(friendly_source_name(""), "Windows Media");
     }
 
@@ -945,6 +917,7 @@ mod tests {
             can_seek: true,
             art_url: Some("smtc:abc".into()),
             art_file: Some("abc.img".into()),
+            ..SmtcState::default()
         };
         let cloned = active.clone();
         assert_eq!(cloned, active);

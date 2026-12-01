@@ -1,16 +1,17 @@
-use crate::model::wide;
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
 
-pub const DESIGNS: [&str; 5] = [
-    "coverflow",
+pub const DESIGNS: [&str; 7] = [
+    "standard",
     "compact",
+    "studio",
     "turntable",
+    "coverflow",
     "orbit",
     "disc",
 ];
 pub const SOURCES: [&str; 3] = ["auto", "ytmusic", "smtc"];
-pub const MIN_SIZE: [i32; 2] = [168, 104];
+pub const MIN_SIZE: [i32; 2] = [168, 96];
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Config {
@@ -36,11 +37,11 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             version: 1,
-            design: "coverflow".into(),
+            design: "studio".into(),
             source: "auto".into(),
             browser: "auto".into(),
             position: None,
-            size: [491, 479],
+            size: [312, 220],
             floating: false,
             open: true,
             queue: false,
@@ -83,6 +84,9 @@ impl Config {
         if matches!(config.design.as_str(), "sleeve" | "lumen" | "sky") {
             config.design = "compact".into();
         }
+        if !DESIGNS.contains(&config.design.as_str()) {
+            config.design = "studio".into();
+        }
         if matches!(config.source.as_str(), "spotify" | "media" | "universal") {
             config.source = "smtc".into();
         }
@@ -122,25 +126,9 @@ impl Config {
     }
     pub fn save(&self, root: &Path) -> Result<(), String> {
         let dir = root.join("config");
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let file = dir.join("native-music.json");
-        let tmp = dir.join("native-music.json.tmp");
-        fs::write(
-            &tmp,
-            serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
-        unsafe {
-            use windows_sys::Win32::Storage::FileSystem::*;
-            if MoveFileExW(
-                wide(&tmp).as_ptr(),
-                wide(&file).as_ptr(),
-                MOVEFILE_REPLACE_EXISTING,
-            ) == 0
-            {
-                return Err(std::io::Error::last_os_error().to_string());
-            }
-        }
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        crate::model::write_config_async(file, bytes);
         Ok(())
     }
 }
@@ -220,7 +208,7 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("lumen-music-surfaces-{}", std::process::id()));
         let mut c = Config::default();
-        c.design = "orbit".into();
+        c.design = "turntable".into();
         c.position = Some([-600, 180]);
         c.size = [480, 620];
         for palette in [

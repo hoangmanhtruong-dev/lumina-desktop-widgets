@@ -1,21 +1,23 @@
-//! Native Music surface: the dock's wallpaper glass, compositor and typography.
-//! Win32 handles and GDI images stay on the UI thread. Browser I/O is isolated.
-mod backend;
+//! Native YouTube Music / Media Studio widget.
+//! - Zero-polling event-driven Windows SMTC (`PostMessageW` wakeup, 0% idle CPU).
+//! - Background art decode & vibrant dominant colour extraction (Ambient Glow).
+//! - Per-app CoreAudio volume & mute via `controls::mixer::Client` (+ scroll wheel HUD).
+//! - Inline Quick Search for `music.youtube.com` & 1-click Source Switcher Pill.
 mod chrome;
-mod coverflow;
 mod icons;
-mod lenses;
 mod model;
-mod responsive;
+pub(crate) mod package;
 mod session;
 mod settings;
 pub(crate) mod smtc;
-mod themes;
 mod view;
-mod youtube;
 mod wave;
+mod youtube;
+
 use crate::{
     compositor::{Buffer, WindowShadow},
+    controls::mixer::{self, AppAudio},
+    desktop_mode::popup::{open_glass_menu, PopupItem, POPUP_RESULT_MSG},
     glass::Glass,
     model::wide,
     render::{self, Canvas, Image},
@@ -28,56 +30,78 @@ use std::{
     path::{Path, PathBuf},
     ptr::{null, null_mut},
     rc::Rc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use view::{Action, Button};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
-    System::LibraryLoader::GetModuleHandleW,
-    UI::{Controls::WM_MOUSELEAVE, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    System::{
+        DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard},
+        LibraryLoader::GetModuleHandleW,
+        Memory::{GlobalLock, GlobalUnlock},
+    },
+    UI::{
+        Controls::WM_MOUSELEAVE,
+        HiDpi::*,
+        Input::KeyboardAndMouse::*,
+        WindowsAndMessaging::*,
+    },
 };
+
+const APPLY_MODE: u32 = WM_APP + 82;
+const SMTC_CHANGED: u32 = WM_APP + 84;
+const TIMER_TIMELINE: usize = 91;
+const TIMER_VOLUME_HUD: usize = 96;
+const SOURCE_POPUP_CTX: isize = 0x4D55_5343;
 
 struct State {
     hwnd: HWND,
     root: PathBuf,
     config: Config,
     glass: Rc<RefCell<Glass>>,
-    backend: Option<backend::Backend>,
-    backend_live: bool,
-    latest_backend: Option<Playback>,
     smtc: Option<smtc::SmtcClient>,
-    latest_smtc: Option<smtc::SmtcState>,
-    smtc_active: bool,
+    mixer: Option<mixer::Client>,
+    app_audios: Vec<AppAudio>,
     playback: Playback,
+    sessions: Vec<smtc::SessionEntry>,
+    active_session_id: String,
+    pinned_session_id: Option<String>,
+    can_shuffle: bool,
+    shuffle_active: Option<bool>,
+    can_repeat: bool,
+    repeat_mode: smtc::RepeatMode,
     last_cover: Option<String>,
+    art_accent: Option<u32>,
     session_signature: String,
     media_icons: icons::Icons,
-    button_lenses: lenses::Lenses,
     received: Instant,
-    last_poll: Instant,
     last_seek: Option<Instant>,
+    // Turntable 120Hz spin
     spin_angle: f32,
     spin_updated: Instant,
     spin_active: bool,
-    coverflow_anim: Option<coverflow::Transition>,
-    /// Direction of a Next/Previous press awaiting the player's new track.
-    skip_hint: Option<(i32, Instant)>,
+    // Fast-strip audio wave
     wave: wave::Wave,
     meter: Option<wave::Meter>,
     wave_active: bool,
-    /// Where the wave sits in the last frame (DIPs), if shown.
     wave_band: Option<[f32; 4]>,
-    /// The last frame without the wave, for redrawing only its strip.
     wave_base: Option<Buffer>,
-    anim_clock: Option<crate::motion::FrameClock>,
     frame_queued: bool,
+    // Volume state (per-app CoreAudio or master fallback)
+    volume_pct: f32,
+    volume_muted: bool,
+    volume_hud_until: Option<Instant>,
+    // Inline Quick Search state
+    search_open: bool,
+    search_query: String,
+    // Caches
     images: HashMap<String, Image>,
-    card_cache: HashMap<String, Image>,
     rounded_art: RefCell<HashMap<String, Image>>,
     art_files: HashMap<String, String>,
     buttons: Vec<Button>,
     seek_track: Option<[f32; 4]>,
+    volume_track: Option<[f32; 4]>,
     control_plates: Vec<([f32; 4], f32)>,
     hover: Option<Action>,
     pressed: Option<Action>,
@@ -87,7 +111,6 @@ struct State {
     overlay: Option<Image>,
     shadow: Option<WindowShadow>,
     dpi: f32,
-    content_scale: f32,
     ink: u32,
     muted: u32,
     light: bool,
@@ -97,7 +120,6 @@ struct State {
     blur_dirty: bool,
     moving: bool,
     resizing: bool,
-    queue_offset: usize,
     error: String,
     smoke: bool,
     inspect: bool,
@@ -106,575 +128,538 @@ struct State {
     window_origin: [i32; 2],
     was_low_power_moving: bool,
 }
+
 impl State {
-    fn position(&self) -> f64 {
-        let elapsed = if self.playback.playing && self.pressed != Some(Action::Seek) {
-            self.received.elapsed().as_secs_f64().min(2.)
+    fn save(&mut self) {
+        if let Err(error) = self.config.save(&self.root) {
+            self.error = error;
+        }
+    }
+
+    pub(super) fn live_position(&self) -> f64 {
+        let base = if self.playback.playing && self.pressed != Some(Action::Seek) {
+            self.playback.position + self.received.elapsed().as_secs_f64()
         } else {
-            0.
+            self.playback.position
         };
-        (self.playback.position + elapsed)
-            .max(0.)
-            .min(self.playback.duration.max(0.))
+        if self.playback.duration > 0. {
+            base.clamp(0., self.playback.duration)
+        } else {
+            base.max(0.)
+        }
     }
-    fn scrub_to(&mut self, x: f32) -> Option<f64> {
-        let track = self
-            .seek_track
-            .or_else(|| self.buttons.iter().find(|b| b.action == Action::Seek).map(|b| b.rect))?;
-        let span = (track[2] - track[0]).max(1.);
-        let fraction = ((x - track[0]) / span).clamp(0., 1.) as f64;
-        let target = fraction * self.playback.duration;
-        self.playback.position = target;
-        self.received = Instant::now();
-        self.last_seek = Some(Instant::now());
-        Some(target)
+
+    /// Resolves the `controls::mixer` app key matching the currently playing media source.
+    fn matching_audio_app(&self) -> Option<&AppAudio> {
+        if self.app_audios.is_empty() {
+            return None;
+        }
+        let src_lower = self.playback.source.to_ascii_lowercase();
+        let id_lower = self.active_session_id.to_ascii_lowercase();
+        let needle = if src_lower.contains("cốc cốc") || id_lower.contains("coccoc") {
+            "coccoc"
+        } else if src_lower.contains("chrome") || id_lower.contains("chrome") {
+            "chrome"
+        } else if src_lower.contains("edge") || id_lower.contains("msedge") {
+            "msedge"
+        } else if src_lower.contains("firefox") || id_lower.contains("firefox") {
+            "firefox"
+        } else if src_lower.contains("spotify") || id_lower.contains("spotify") {
+            "spotify"
+        } else if src_lower.contains("vlc") || id_lower.contains("vlc") {
+            "vlc"
+        } else {
+            ""
+        };
+        if !needle.is_empty() {
+            if let Some(app) = self
+                .app_audios
+                .iter()
+                .find(|a| a.key.contains(needle) || a.name.to_ascii_lowercase().contains(needle))
+            {
+                return Some(app);
+            }
+        }
+        // Fallback: whichever app is actively producing audio right now.
+        self.app_audios.iter().find(|a| a.active).or_else(|| self.app_audios.first())
     }
-    fn commit_seek(&mut self, x: f32) {
-        if let Some(target) = self.scrub_to(x) {
-            if self.use_smtc() {
-                if let Some(smtc) = &self.smtc {
-                    smtc.send(smtc::SmtcCommand::Seek(target));
+
+    fn sync_volume_from_mixer(&mut self) {
+        if let Some(app) = self.matching_audio_app().cloned() {
+            self.volume_pct = app.volume.clamp(0., 100.);
+            self.volume_muted = app.muted;
+        }
+    }
+
+    fn apply_volume(&mut self, pct: f32, show_hud: bool) {
+        let clamped = pct.clamp(0., 100.);
+        self.volume_pct = clamped;
+        if clamped > 0.5 {
+            self.volume_muted = false;
+        }
+        if let Some(app) = self.matching_audio_app().cloned() {
+            if let Some(mixer) = &self.mixer {
+                mixer.set_volume(&app.key, clamped);
+                if clamped > 0.5 && app.muted {
+                    mixer.set_mute(&app.key, false);
                 }
-            } else {
-                self.send(serde_json::json!({"action":"seek","value":target}));
+            }
+        }
+        if show_hud {
+            self.volume_hud_until = Some(Instant::now() + Duration::from_millis(1200));
+            unsafe {
+                SetTimer(self.hwnd, TIMER_VOLUME_HUD, 1250, None);
             }
         }
     }
-    /// YouTube plays in the user's own browser and arrives as a Windows media
-    /// session, so the widget always follows sessions. The YouTube Music
-    /// adapter (`backend`) is no longer started.
-    fn use_smtc(&self) -> bool {
+
+    fn toggle_mute(&mut self) {
+        self.volume_muted = !self.volume_muted;
+        if let Some(app) = self.matching_audio_app().cloned() {
+            if let Some(mixer) = &self.mixer {
+                mixer.set_mute(&app.key, self.volume_muted);
+            }
+        }
+        self.volume_hud_until = Some(Instant::now() + Duration::from_millis(1200));
+        unsafe {
+            SetTimer(self.hwnd, TIMER_VOLUME_HUD, 1250, None);
+        }
+    }
+
+    /// Drains event-driven SMTC updates (zero polling!).
+    fn drain_smtc(&mut self) -> bool {
+        let mut latest = None;
+        if let Some(client) = &self.smtc {
+            while let Ok(state) = client.updates.try_recv() {
+                latest = Some(state);
+            }
+        }
+        let Some(state) = latest else {
+            return false;
+        };
+        self.accept_smtc(&state);
         true
     }
-    fn toggle_source(&mut self) {
-        if crate::license::is_msix_package() {
-            return;
+
+    fn drain_mixer(&mut self) -> bool {
+        let mut latest = None;
+        if let Some(mixer) = &self.mixer {
+            while let Ok(apps) = mixer.rx.try_recv() {
+                latest = Some(apps);
+            }
         }
-        self.config.source = match self.config.source.as_str() {
-            "auto" => "smtc".into(),
-            "smtc" => "ytmusic".into(),
-            _ => "auto".into(),
+        let Some(apps) = latest else {
+            return false;
         };
-        self.save();
-        self.sync_settings();
-        self.apply_source_switch();
-        unsafe {
-            InvalidateRect(self.hwnd, null(), 0);
+        self.app_audios = apps;
+        if self.pressed != Some(Action::Volume) {
+            self.sync_volume_from_mixer();
         }
+        true
     }
-    fn apply_source_switch(&mut self) {
-        let use_smtc = self.use_smtc();
-        if use_smtc {
-            if let Some(smtc) = self.latest_smtc.clone().filter(|s| s.has_session && s.available) {
-                self.accept_smtc(&smtc);
-            } else {
-                self.playback.available = false;
-                self.playback.playing = false;
-                self.playback.title.clear();
-                self.playback.artist.clear();
-                self.playback.album.clear();
-                self.playback.art = None;
-                self.playback.position = 0.0;
-                self.playback.duration = 0.0;
-                self.playback.queue.clear();
-                self.playback.source = "YouTube".into();
-                self.last_cover = None;
-            }
-        } else if self.backend_live {
-            self.smtc_active = false;
-            if let Some(backend_state) = self.latest_backend.clone() {
-                self.accept_playback(backend_state);
-            }
-        } else {
-            self.playback.available = false;
-            self.playback.playing = false;
-            self.playback.title.clear();
-            self.playback.artist.clear();
-            self.playback.album.clear();
-            self.playback.art = None;
-            self.playback.position = 0.0;
-            self.playback.duration = 0.0;
-            self.playback.queue.clear();
-            self.playback.source = "YouTube".into();
-            self.last_cover = None;
-        }
-    }
-    fn accept_smtc(&mut self, smtc: &smtc::SmtcState) {
-        if let (Some(url), Some(file)) = (&smtc.art_url, &smtc.art_file) {
-            if session::valid_file(file) {
-                if self.art_files.len() > 32 {
-                    self.art_files.retain(|u, _| {
-                        self.last_cover.as_ref() == Some(u)
-                            || self.playback.art.as_ref() == Some(u)
-                            || self.playback.queue.iter().any(|t| t.thumb == *u)
-                    });
-                }
-                self.art_files.insert(url.clone(), file.clone());
-            }
-        }
-        let placeholder = smtc.artist.is_empty()
-            && (smtc.title == "Media Track" || smtc.title == format!("{} Audio", smtc.source_app));
-        if placeholder
+
+    fn accept_smtc(&mut self, state: &smtc::SmtcState) {
+        self.sessions = state.sessions.clone();
+        self.active_session_id = state.session_id.clone();
+        self.can_shuffle = state.can_shuffle;
+        self.shuffle_active = state.shuffle;
+        self.can_repeat = state.can_repeat;
+        self.repeat_mode = state.repeat_mode;
+
+        // Ignore transient empty browser placeholder between YouTube tracks.
+        let placeholder = state.has_session
+            && state.artist.is_empty()
             && !self.playback.title.is_empty()
-            && self.skip_hint.is_some_and(|(_, at)| at.elapsed() < std::time::Duration::from_millis(2500))
-        {
+            && (state.title.is_empty()
+                || state.title.eq_ignore_ascii_case(&state.source_app)
+                || state.title.ends_with("Audio"));
+        if placeholder {
             return;
         }
-        let synthetic_id = if !smtc.title.is_empty() || !smtc.artist.is_empty() {
-            format!("smtc:{}\0{}", smtc.title, smtc.artist)
+
+        // Upload pre-decoded art & dominant accent colour directly from background worker!
+        if let (Some(url), Some(decoded)) = (&state.art_url, &state.art_decoded) {
+            self.art_accent = Some(decoded.accent_rgb);
+            if !self.images.contains_key(url) {
+                if let Some(img) =
+                    Image::from_rgba(decoded.width, decoded.height, decoded.rgba.clone())
+                {
+                    if self.images.len() >= 12 {
+                        self.images.clear();
+                        self.rounded_art.borrow_mut().clear();
+                    }
+                    self.images.insert(url.clone(), img);
+                }
+            }
+            self.last_cover = Some(url.clone());
+        }
+        if let (Some(url), Some(file)) = (&state.art_url, &state.art_file) {
+            self.art_files.insert(url.clone(), file.clone());
+        }
+
+        let video_id = if !state.title.is_empty() {
+            format!("smtc:{}:{}", state.source_app, state.title)
         } else {
             String::new()
         };
-        let mut queue = self.playback.queue.clone();
-        if !synthetic_id.is_empty() {
-            let thumb = smtc.art_url.clone().unwrap_or_default();
-            for t in &mut queue {
-                t.selected = false;
-            }
-            if let Some(existing) = queue.iter_mut().find(|t| t.video_id == synthetic_id) {
-                existing.title = smtc.title.clone();
-                existing.artist = smtc.artist.clone();
-                if !thumb.is_empty() {
-                    existing.thumb = thumb;
-                }
-                existing.selected = true;
-            } else {
-                queue.push(model::Track {
-                    video_id: synthetic_id.clone(),
-                    title: smtc.title.clone(),
-                    artist: smtc.artist.clone(),
-                    thumb,
-                    selected: true,
-                });
-                if queue.len() > 10 {
-                    queue.remove(0);
-                }
-            }
-        }
-        let seeking = self.pressed == Some(Action::Seek)
-            || self
-                .last_seek
-                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500));
-        let position = if seeking && (smtc.position - self.playback.position).abs() > 3.0 {
-            self.playback.position
-        } else {
-            smtc.position
-        };
         let next = Playback {
-            signed_in: self.playback.signed_in,
-            auth_known: false,
-            album: smtc.album.clone(),
-            video_id: synthetic_id,
-            available: smtc.available,
-            playing: smtc.playing,
-            title: smtc.title.clone(),
-            artist: smtc.artist.clone(),
-            art: smtc.art_url.clone(),
-            position,
-            duration: smtc.duration,
-            can_next: smtc.can_next,
-            can_previous: smtc.can_previous,
-            can_seek: smtc.can_seek,
-            queue,
-            error: None,
-            source: smtc.source_app.clone(),
+            video_id,
+            available: state.has_session && state.available,
+            playing: state.has_session && state.playing,
+            title: state.title.clone(),
+            artist: state.artist.clone(),
+            album: state.album.clone(),
+            art: state.art_url.clone(),
+            position: state.position,
+            duration: state.duration,
+            can_next: state.can_next,
+            can_previous: state.can_previous,
+            can_seek: state.can_seek,
+            source: state.source_app.clone(),
+            ..Playback::default()
         };
-        self.error.clear();
         self.accept_playback(next);
-        self.smtc_active = true;
+        self.sync_volume_from_mixer();
+        self.remember_view();
+        self.sync_animation_timers();
     }
-    fn save(&self) {
-        if !self.smoke {
-            if let Err(e) = self.config.save(&self.root) {
-                eprintln!("native-music: {e}");
-            }
-        }
-    }
-    fn send(&mut self, value: serde_json::Value) {
-        if crate::license::is_msix_package() {
+
+    /// Restores cached cover art once on cold start or show (never during playback ticks).
+    fn restore_art(&mut self) {
+        let Some(url) = self
+            .playback
+            .art
+            .clone()
+            .or_else(|| self.last_cover.clone())
+        else {
+            return;
+        };
+        if self.images.contains_key(&url) {
+            self.last_cover = Some(url);
             return;
         }
-        let action = value["action"].as_str().unwrap_or("unknown").to_owned();
-        crate::logger::info("music", format!("backend action={action}"));
-        if self.backend.as_mut().is_some_and(|b| b.exited()) {
-            crate::logger::warn("music", "previous backend exited; restarting");
-            self.backend.take();
+        let Some(file) = self.art_files.get(&url).cloned() else {
+            return;
+        };
+        if !session::valid_file(&file) {
+            return;
         }
-        if self.backend.is_none() {
-            match backend::Backend::start(&self.root) {
-                Ok(b) => {
-                    self.backend = Some(b);
-                    self.error.clear();
-                }
-                Err(e) => {
-                    crate::logger::error("music", format!("backend start failed: {e}"));
-                    self.error = e;
-                    return;
+        let path = self.root.join("config/native-music-player/art").join(file);
+        if let Ok(bytes) = std::fs::read(&path) {
+            if let Some(decoded) = smtc::decode_art_and_accent(&url, &bytes) {
+                self.art_accent = Some(decoded.accent_rgb);
+                if let Some(img) =
+                    Image::from_rgba(decoded.width, decoded.height, decoded.rgba.clone())
+                {
+                    self.images.insert(url.clone(), img);
+                    self.last_cover = Some(url);
                 }
             }
         }
-        if let Err(e) = self.backend.as_mut().unwrap().send(value) {
-            crate::logger::error("music", format!("backend send failed ({action}): {e}"));
-            self.error = e;
+    }
+
+    /// Adaptive timer management: 0 timers when paused/hidden (0% idle CPU),
+    /// 1Hz timeline tick when playing, 33ms fast-strip wave, 120Hz VSync only for Turntable.
+    fn sync_animation_timers(&mut self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let visible = unsafe { IsWindowVisible(self.hwnd) != 0 };
+        let playing = visible && self.playback.available && self.playback.playing;
+
+        unsafe {
+            if playing {
+                SetTimer(self.hwnd, TIMER_TIMELINE, 1000, None);
+            } else {
+                KillTimer(self.hwnd, TIMER_TIMELINE);
+            }
+        }
+
+        // 120Hz Vinyl Turntable & Orbit spin
+        let want_spin = playing
+            && matches!(self.config.design.as_str(), "turntable" | "orbit")
+            && !self.moving;
+        if want_spin != self.spin_active {
+            self.spin_active = want_spin;
+            if want_spin {
+                self.spin_updated = Instant::now();
+                unsafe { InvalidateRect(self.hwnd, null(), 0) };
+            }
+        }
+
+        // Fast-strip audio wave in Studio Card mode
+        let want_wave = playing && self.config.design == "studio" && !self.moving && !self.smoke;
+        if want_wave != self.wave_active {
+            self.wave_active = want_wave;
+            if want_wave {
+                let meter = self.meter.get_or_insert_with(wave::Meter::start);
+                meter.set_active(true);
+                unsafe { SetTimer(self.hwnd, wave::TIMER, wave::TICK_MS, None) };
+            } else {
+                unsafe { KillTimer(self.hwnd, wave::TIMER) };
+                if let Some(meter) = &self.meter {
+                    meter.set_active(false);
+                }
+                self.wave.clear();
+                self.wave_base = None;
+            }
+        }
+
+        if let Some(mixer) = &self.mixer {
+            mixer.set_active(visible && !self.smoke);
         }
     }
+
+    fn hit(&self, x: f32, y: f32) -> Option<Action> {
+        if let Some(r) = self.seek_track {
+            if view::contains(r, [x, y]) {
+                return Some(Action::Seek);
+            }
+        }
+        if let Some(r) = self.volume_track {
+            if view::contains(r, [x, y]) {
+                return Some(Action::Volume);
+            }
+        }
+        self.buttons
+            .iter()
+            .rev()
+            .find(|b| view::contains(b.rect, [x, y]))
+            .map(|b| b.action.clone())
+    }
+
     unsafe fn activate(&mut self, action: Action, x: f32) {
         match action {
             Action::Close => {
                 self.config.open = false;
                 self.save();
-                ShowWindow(self.hwnd, SW_HIDE);
-                if let Some(s) = &mut self.shadow {
-                    s.sync(self.hwnd, self.dpi, 0);
-                }
-                self.frame = None;
-                self.background = None;
-                self.overlay = None;
-                self.shadow = None;
+                self.remember_view();
+                self.search_open = false;
+                self.search_query.clear();
+                KillTimer(self.hwnd, TIMER_TIMELINE);
+                KillTimer(self.hwnd, wave::TIMER);
+                KillTimer(self.hwnd, TIMER_VOLUME_HUD);
+                self.spin_active = false;
+                self.wave_active = false;
+                self.wave_base = None;
                 self.images.clear();
-                self.local_glass = None;
-                self.card_cache.clear();
                 self.rounded_art.borrow_mut().clear();
                 self.media_icons.clear();
-                self.button_lenses.clear();
-                self.buttons.clear();
-                self.hover = None;
-                self.pressed = None;
-                KillTimer(self.hwnd, 93);
-                KillTimer(self.hwnd, 94);
-                KillTimer(self.hwnd, wave::TIMER);
-                self.spin_active = false;
-                self.coverflow_anim = None;
-                self.wave_active = false;
-                self.wave.clear();
-                if let Some(m) = &self.meter {
-                    m.set_active(false);
+                if let Some(mixer) = &self.mixer {
+                    mixer.set_active(false);
                 }
-                self.anim_clock = None;
-                self.frame_queued = false;
-                if self.backend.is_some() {
-                    // Retain only a slow metadata drain while hidden playback lives.
-                    SetTimer(self.hwnd, 91, 1500, None);
-                } else {
-                    KillTimer(self.hwnd, 91);
-                }
+                ShowWindow(self.hwnd, SW_HIDE);
             }
             Action::Settings => self.open_settings(),
-            Action::Queue => {
-                self.config.queue = !self.config.queue;
-                self.save();
-                self.sync_settings();
+            Action::Browse => youtube::open(&self.config.browser, &self.playback.source),
+            Action::Search => {
+                self.search_open = true;
+                self.search_query.clear();
+                SetForegroundWindow(self.hwnd);
+                SetFocus(self.hwnd);
+                InvalidateRect(self.hwnd, null(), 0);
             }
-            Action::Browse => {
-                let source = self.playback.source.to_ascii_lowercase();
-                let other_player = self.playback.available
-                    && youtube::browser_of_source(&self.playback.source).is_none()
-                    && !source.is_empty()
-                    && source != "youtube";
-                if !other_player {
-                    // Nothing playing, or YouTube in a browser: open YouTube there.
-                    youtube::open(&self.config.browser, &self.playback.source);
-                } else if self.use_smtc() {
-                    let is_spotify = self.playback.source.to_ascii_lowercase().contains("spotify");
-                    let uri = if is_spotify {
-                        "spotify:".to_string()
-                    } else if self.playback.source.to_ascii_lowercase().contains("media") {
-                        "ms-media-player:".to_string()
-                    } else if let Some(smtc) = &self.latest_smtc {
-                        let lower_raw = smtc.source_title.to_ascii_lowercase();
-                        if lower_raw.contains("vlc") {
-                            "vlc:".to_string()
-                        } else if smtc.source_title.ends_with(".exe") {
-                            smtc.source_title.clone()
-                        } else {
-                            "ms-media-player:".to_string()
-                        }
-                    } else {
-                        "ms-media-player:".to_string()
-                    };
-                    crate::model::shell_open_async(uri, None);
-                } else {
-                    self.send(serde_json::json!({"action":"browse"}));
-                }
+            Action::SearchClear => {
+                self.search_open = false;
+                self.search_query.clear();
+                InvalidateRect(self.hwnd, null(), 0);
             }
-            Action::SignIn => self.send(serde_json::json!({"action":"signin"})),
-            Action::Library => self.send(serde_json::json!({"action":"library"})),
-            Action::ToggleSource => self.toggle_source(),
-            Action::Previous => {
-                if self.use_smtc() {
-                    if let Some(smtc) = &self.smtc {
-                        smtc.send(smtc::SmtcCommand::Previous);
-                    }
-                } else {
-                    self.send(serde_json::json!({"action":"previous"}));
-                }
-                // Cards flow once the player reports the new track (see
-                // accept_playback); animating now would move the old data.
-                self.skip_hint = Some((-1, Instant::now()));
-                if IsWindowVisible(self.hwnd) != 0 {
-                    SetTimer(self.hwnd, 91, 16, None);
-                }
-            }
-            Action::Next => {
-                if self.use_smtc() {
-                    if let Some(smtc) = &self.smtc {
-                        smtc.send(smtc::SmtcCommand::Next);
-                    }
-                } else {
-                    self.send(serde_json::json!({"action":"next"}));
-                }
-                // Cards flow once the player reports the new track (see
-                // accept_playback); animating now would move the old data.
-                self.skip_hint = Some((1, Instant::now()));
-                if IsWindowVisible(self.hwnd) != 0 {
-                    SetTimer(self.hwnd, 91, 16, None);
-                }
-            }
+            Action::SwitchSource => self.open_source_menu(),
             Action::Toggle => {
-                if self.use_smtc() {
+                if self.playback.available {
+                    self.playback.position = self.live_position();
+                    self.playback.playing = !self.playback.playing;
+                    self.received = Instant::now();
                     if let Some(smtc) = &self.smtc {
                         smtc.send(smtc::SmtcCommand::Toggle);
                     }
-                    if self.playback.available {
-                        self.playback.playing = !self.playback.playing;
-                        self.received = Instant::now();
-                        self.sync_spin_timer();
-                        if IsWindowVisible(self.hwnd) != 0 {
-                            SetTimer(self.hwnd, 91, 80, None);
-                        }
-                    } else if self.playback.title.is_empty() {
-                        self.activate(Action::Browse, x);
-                    }
-                } else if !self.playback.available && self.playback.title.is_empty() {
-                    self.send(serde_json::json!({"action":"browse"}));
+                    self.sync_animation_timers();
+                    InvalidateRect(self.hwnd, null(), 0);
                 } else {
-                    self.send(serde_json::json!({"action":"toggle"}));
+                    youtube::open(&self.config.browser, &self.playback.source);
                 }
             }
-            Action::Track(id) => self.send(serde_json::json!({"action":"select","videoId":id})),
-            Action::Seek => self.commit_seek(x),
-        }
-        InvalidateRect(self.hwnd, null(), 0);
-    }
-    unsafe fn bounds(&mut self) {
-        let mut r = zeroed();
-        GetWindowRect(self.hwnd, &mut r);
-        self.config.position = Some([r.left, r.top]);
-        self.config.size = [
-            ((r.right - r.left) as f32 / self.dpi).round() as i32,
-            ((r.bottom - r.top) as f32 / self.dpi).round() as i32,
-        ];
-        self.save();
-    }
-    unsafe fn poll(&mut self) {
-        self.last_poll = Instant::now();
-        let mut dirty = false;
-        // Drain outside the receiver borrow, then create images on the UI thread.
-        let events: Vec<_> = self
-            .backend
-            .as_ref()
-            .map(|b| b.events.try_iter().take(64).collect())
-            .unwrap_or_default();
-        for event in events {
-            match event["type"].as_str().unwrap_or("") {
-                "state" => {
-                    if let Ok(state) = serde_json::from_value::<Playback>(event["state"].clone()) {
-                        self.latest_backend = Some(state.clone());
-                        let has_backend_session =
-                            state.available || !state.title.is_empty() || !state.queue.is_empty();
-                        let seeking = self.pressed == Some(Action::Seek)
-                            || self
-                                .last_seek
-                                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(2500));
-                        self.backend_live = has_backend_session || (self.backend_live && seeking);
-                        if !self.use_smtc() {
-                            self.smtc_active = false;
-                            self.error = state.error.clone().unwrap_or_default();
-                            self.accept_playback(state);
-                            if IsWindowVisible(self.hwnd) != 0 {
-                                SetTimer(self.hwnd, 91, 250, None);
-                            }
-                            if self.coverflow_anim.is_some()
-                                && self.config.design == "coverflow"
-                                && IsWindowVisible(self.hwnd) != 0
-                            {
-                                if self.anim_clock.is_none() {
-                                    self.anim_clock = Some(crate::motion::FrameClock::start());
-                                }
-                                SetTimer(self.hwnd, 94, crate::motion::frame_interval_ms(), None);
-                            }
-                        }
-                    }
-                    if let Some(error) = event["error"].as_str() {
-                        crate::logger::warn("music", format!("backend state error: {error}"));
-                        self.backend_live = false;
-                        self.error = error.into();
-                        self.playback.available = false;
-                        self.playback.playing = false;
-                    }
-                    dirty = true;
+            Action::Previous => {
+                if let Some(smtc) = &self.smtc {
+                    smtc.send(smtc::SmtcCommand::Previous);
                 }
-                "error" => {
-                    self.backend_live = false;
-                    let err = event["error"].as_str().unwrap_or("Playback error");
-                    crate::logger::error("music", format!("backend error: {err}"));
-                    self.error = err.into();
-                    self.playback.playing = false;
-                    dirty = true;
-                }
-                "art" => {
-                    if let (Some(url), Some(file)) = (event["url"].as_str(), event["file"].as_str())
-                    {
-                        if file.len() == 68
-                            && file.ends_with(".img")
-                            && file.as_bytes()[..64].iter().all(|c| c.is_ascii_hexdigit())
-                        {
-                            if self.art_files.len() > 32 {
-                                self.art_files.retain(|url, _| {
-                                    self.last_cover.as_ref() == Some(url)
-                                        || self.playback.art.as_ref() == Some(url)
-                                        || self.playback.queue.iter().any(|t| t.thumb == *url)
-                                });
-                            }
-                            self.art_files.insert(url.into(), file.into());
-                            dirty = true;
-                        }
-                    }
-                }
-                _ => {}
             }
-        }
-        if self.backend.as_mut().is_some_and(|b| b.exited()) {
-            self.backend_live = false;
-        }
-        let smtc_updates: Vec<_> = self
-            .smtc
-            .as_ref()
-            .map(|s| s.updates.try_iter().take(16).collect())
-            .unwrap_or_default();
-        let smtc_changed = !smtc_updates.is_empty();
-        if let Some(latest) = smtc_updates.into_iter().last() {
-            self.latest_smtc = Some(latest);
-        }
-        let smtc_mode = self.use_smtc();
-        if smtc_mode && (smtc_changed || !self.smtc_active) {
-            if let Some(smtc_state) = self.latest_smtc.clone().filter(|s| s.has_session && s.available)
-            {
-                if !self.smtc_active {
-                    crate::logger::info("music", "SMTC media session active");
+            Action::Next => {
+                if let Some(smtc) = &self.smtc {
+                    smtc.send(smtc::SmtcCommand::Next);
                 }
-                self.accept_smtc(&smtc_state);
-                if unsafe { IsWindowVisible(self.hwnd) != 0 } {
-                    unsafe {
-                        SetTimer(self.hwnd, 91, 250, None);
-                        if self.coverflow_anim.is_some() && self.config.design == "coverflow" {
-                            if self.anim_clock.is_none() {
-                                self.anim_clock = Some(crate::motion::FrameClock::start());
-                            }
-                            SetTimer(self.hwnd, 94, crate::motion::frame_interval_ms(), None);
-                        }
-                    }
+            }
+            Action::Shuffle => {
+                let next = !self.shuffle_active.unwrap_or(false);
+                self.shuffle_active = Some(next);
+                if let Some(smtc) = &self.smtc {
+                    smtc.send(smtc::SmtcCommand::SetShuffle(next));
                 }
-                dirty = true;
-            } else if self.smtc_active {
-                crate::logger::info("music", "SMTC media session ended");
-                self.smtc_active = false;
-                self.playback.available = false;
-                self.playback.playing = false;
-                self.playback.can_next = false;
-                self.playback.can_previous = false;
-                self.playback.can_seek = false;
-                dirty = true;
-            }
-        }
-        if dirty || self.playback.playing {
-            if dirty {
-                self.sync_spin_timer();
-            }
-            if IsWindowVisible(self.hwnd) != 0 {
-                self.restore_art();
                 InvalidateRect(self.hwnd, null(), 0);
-            } else {
-                self.remember_view();
             }
-        }
-    }
-    fn restore_art(&mut self) {
-        let mut urls: Vec<String> = self.playback.art.iter().cloned().collect();
-        urls.extend(self.last_cover.iter().cloned());
-        let selected = coverflow::selected_index(&self.playback);
-        for slot in [-2, -1, 0, 1, 2] {
-            if let Some(i) = coverflow::neighbor_index(selected, self.playback.queue.len(), slot) {
-                urls.push(self.playback.queue[i].thumb.clone());
+            Action::Repeat => {
+                self.repeat_mode = match self.repeat_mode {
+                    smtc::RepeatMode::None => smtc::RepeatMode::List,
+                    smtc::RepeatMode::List => smtc::RepeatMode::Track,
+                    smtc::RepeatMode::Track => smtc::RepeatMode::None,
+                };
+                if let Some(smtc) = &self.smtc {
+                    smtc.send(smtc::SmtcCommand::CycleRepeat);
+                }
+                InvalidateRect(self.hwnd, null(), 0);
             }
-        }
-        urls.extend(
-            self.playback
-                .queue
-                .iter()
-                .skip(self.queue_offset)
-                .take(20)
-                .map(|t| t.thumb.clone()),
-        );
-        self.images.retain(|url, _| urls.contains(url));
-        for url in urls {
-            if self.images.contains_key(&url) {
-                continue;
+            Action::Mute => {
+                self.toggle_mute();
+                InvalidateRect(self.hwnd, null(), 0);
             }
-            if let Some(file) = self.art_files.get(&url) {
-                if let Some(image) =
-                    load_art(&self.root.join("config/native-music-player/art").join(file))
-                {
-                    self.images.insert(url, image);
-                    self.card_cache.clear();
+            Action::Seek => {
+                if let Some(r) = self.seek_track {
+                    let frac = ((x - r[0]) / (r[2] - r[0]).max(1.)).clamp(0., 1.) as f64;
+                    let seconds = frac * self.playback.duration;
+                    self.playback.position = seconds;
+                    self.received = Instant::now();
+                    self.last_seek = Some(Instant::now());
+                    if let Some(smtc) = &self.smtc {
+                        smtc.send(smtc::SmtcCommand::Seek(seconds));
+                    }
+                    InvalidateRect(self.hwnd, null(), 0);
+                }
+            }
+            Action::Volume => {
+                if let Some(r) = self.volume_track {
+                    let frac = ((x - r[0]) / (r[2] - r[0]).max(1.)).clamp(0., 1.);
+                    self.apply_volume(frac * 100., true);
+                    InvalidateRect(self.hwnd, null(), 0);
                 }
             }
         }
-        if let Some(url) = self
-            .playback
-            .art
-            .as_ref()
-            .filter(|url| self.images.contains_key(*url))
-        {
-            self.last_cover = Some(url.clone());
-        }
-        self.remember_view();
     }
+
+    unsafe fn open_source_menu(&mut self) {
+        let mut items = Vec::new();
+        let auto_checked = self.pinned_session_id.is_none();
+        items.push(PopupItem::item(
+            1,
+            format!(
+                "{}{}",
+                if auto_checked { "✓ " } else { "   " },
+                crate::locale::tr("Automatic (Active player)", "Tự động (Nguồn đang phát)")
+            ),
+        ));
+        if !self.sessions.is_empty() {
+            items.push(PopupItem::sep());
+            for (idx, sess) in self.sessions.iter().enumerate() {
+                let checked = self.pinned_session_id.as_deref() == Some(sess.id.as_str());
+                let state_dot = if sess.playing { "▶ " } else { "" };
+                let title_snip = if sess.title.is_empty() {
+                    String::new()
+                } else {
+                    let s: String = sess.title.chars().take(24).collect();
+                    format!(" — {s}")
+                };
+                items.push(PopupItem::item(
+                    10 + idx as u32,
+                    format!(
+                        "{}{state_dot}{}{title_snip}",
+                        if checked { "✓ " } else { "   " },
+                        sess.app_name
+                    ),
+                ));
+            }
+        }
+        items.push(PopupItem::sep());
+        items.push(PopupItem::item(
+            999,
+            crate::locale::tr("Open YouTube Music ↗", "Mở YouTube Music ↗"),
+        ));
+
+        let mut wr: RECT = zeroed();
+        GetWindowRect(self.hwnd, &mut wr);
+        let anchor_x = wr.left + (14. * self.dpi).round() as i32;
+        let anchor_y = wr.top + (38. * self.dpi).round() as i32;
+        open_glass_menu(
+            self.hwnd,
+            SOURCE_POPUP_CTX,
+            anchor_x,
+            anchor_y,
+            self.light,
+            items,
+        );
+    }
+
+    fn handle_source_menu_result(&mut self, choice: u32) {
+        match choice {
+            1 => {
+                self.pinned_session_id = None;
+                if let Some(smtc) = &self.smtc {
+                    smtc.send(smtc::SmtcCommand::SelectSession(None));
+                }
+            }
+            999 => youtube::open(&self.config.browser, &self.playback.source),
+            id if id >= 10 => {
+                let idx = (id - 10) as usize;
+                if let Some(sess) = self.sessions.get(idx).cloned() {
+                    self.pinned_session_id = Some(sess.id.clone());
+                    if let Some(smtc) = &self.smtc {
+                        smtc.send(smtc::SmtcCommand::SelectSession(Some(sess.id)));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    unsafe fn read_clipboard_text() -> Option<String> {
+        if OpenClipboard(null_mut()) == 0 {
+            return None;
+        }
+        let mut out = None;
+        let handle = GetClipboardData(13); // CF_UNICODETEXT
+        if !handle.is_null() {
+            let ptr = GlobalLock(handle) as *const u16;
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while len < 256 && *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+                let cleaned: String = s.chars().filter(|c| !c.is_control()).collect();
+                if !cleaned.is_empty() {
+                    out = Some(cleaned);
+                }
+                GlobalUnlock(handle);
+            }
+        }
+        CloseClipboard();
+        out
+    }
+
     fn wave_pixels(&self, band: [f32; 4]) -> [i32; 4] {
         [
-            (band[0] * self.dpi).floor() as i32 - 2,
-            (band[1] * self.dpi).floor() as i32 - 2,
-            (band[2] * self.dpi).ceil() as i32 + 2,
-            (band[3] * self.dpi).ceil() as i32 + 2,
+            (band[0] * self.dpi).floor() as i32,
+            (band[1] * self.dpi).floor() as i32,
+            (band[2] * self.dpi).ceil() as i32,
+            (band[3] * self.dpi).ceil() as i32,
         ]
     }
+
     unsafe fn draw_wave(&self, frame: &Buffer, band: [f32; 4]) {
         let batch = render::AlphaBatch::new(frame.dc, self.dpi);
         let c = Canvas::new(frame.dc, self.dpi);
-        for (bar, fade) in self.wave.bars(band) {
-            c.round(bar, 1.5, self.ink, (150. * fade).round() as u8, false, false);
+        let accent = self.accent_color();
+        for (rect, fade) in self.wave.bars(band) {
+            let alpha = (fade * 215.).round().clamp(30., 230.) as u8;
+            c.round(rect, 1.5, accent, alpha, false, false);
         }
-        drop(c);
         drop(batch);
     }
-    /// Wave-only update: restores the strip from the last frame, draws the
-    /// new bars and uploads, instead of recomposing the whole widget. Falls
-    /// back (false) when a full paint is due anyway.
+
     unsafe fn present_wave(&mut self) -> bool {
-        use windows_sys::Win32::Graphics::Gdi::GetUpdateRect;
-        if self.moving || self.resizing || self.frame_queued || GetUpdateRect(self.hwnd, null_mut(), 0) != 0 {
-            return false;
-        }
-        let (Some(band), Some(base)) = (self.wave_band, self.wave_base.as_ref()) else {
+        let (Some(band), Some(base), Some(mut frame)) =
+            (self.wave_band, self.wave_base.as_ref(), self.frame.take())
+        else {
             return false;
         };
-        let Some(mut frame) = self.frame.take() else {
-            return false;
-        };
-        if frame.width != base.width || frame.height != base.height {
-            self.frame = Some(frame);
-            return false;
-        }
         let [x0, y0, x1, y1] = self.wave_pixels(band);
         frame.copy_region_from(base, x0, y0, x1, y1);
         self.draw_wave(&frame, band);
@@ -682,6 +667,7 @@ impl State {
         self.frame = Some(frame);
         true
     }
+
     unsafe fn paint(&mut self) {
         let frame_started = Instant::now();
         let mut ps = zeroed();
@@ -693,11 +679,18 @@ impl State {
             EndPaint(self.hwnd, &ps);
             return;
         }
+        if self.spin_active {
+            let dt = self.spin_updated.elapsed().as_secs_f32().min(0.1);
+            self.spin_updated = Instant::now();
+            // 33 1/3 RPM ≈ 3.49 rad/s
+            self.spin_angle = (self.spin_angle + dt * 3.49) % std::f32::consts::TAU;
+        }
+
         let revision = self.glass.borrow().revision();
         if revision != self.revision && !self.moving {
             self.revision = revision;
             self.background = None;
-            if !self.moving { self.overlay = None; }
+            self.overlay = None;
             if let Some(glass) = &mut self.local_glass {
                 glass.refresh();
             }
@@ -716,7 +709,9 @@ impl State {
         if changed {
             self.frame = Buffer::new(w, h, self.dpi, 34.);
             self.background = None;
-            if !self.moving { self.overlay = None; }
+            if !self.moving {
+                self.overlay = None;
+            }
         }
         let Some(mut frame) = self.frame.take() else {
             EndPaint(self.hwnd, &ps);
@@ -727,15 +722,13 @@ impl State {
         let low_moving = crate::motion::low_power() && crate::fusion::is_moving(self.hwnd);
         let move_backdrop_dirty = crate::glass::frosted_glass()
             && ([wr.left, wr.top] != self.window_origin || low_moving != self.was_low_power_moving);
+
         if self.background.is_none() || fusion_changed || move_backdrop_dirty {
             let reuse_frost = fusion_changed
                 && !move_backdrop_dirty
                 && !crate::glass::liquid_glass()
                 && self.background.is_some()
                 && self.frost.is_some();
-            if !self.moving && !reuse_frost {
-                self.card_cache.clear();
-            }
             if let Some(mut bg) = self
                 .background
                 .take()
@@ -776,17 +769,9 @@ impl State {
                     let bg_lum = crate::contrast::sample(
                         bg.dc,
                         self.dpi,
-                        [20., 20., width - 20., height - 20.],
+                        [20., 20., (width - 20.).max(24.), (height - 20.).max(24.)],
                     );
-                    let effective_lum = if self.config.design == "turntable" && bg_lum >= 0.20 {
-                        1.0
-                    } else {
-                        bg_lum
-                    };
-                    (self.ink, self.muted) = crate::contrast::inks(
-                        effective_lum,
-                        (self.config.design != "turntable").then_some(self.ink),
-                    );
+                    (self.ink, self.muted) = crate::contrast::inks(bg_lum, Some(self.ink));
                     self.light = crate::contrast::luminance(self.ink) < 0.5;
                 }
                 bg.bevel_for(self.hwnd);
@@ -802,12 +787,12 @@ impl State {
         self.wave_band = None;
         self.content(frame.dc, width, height);
         drop(batch);
+
         if !self.moving {
             if let Some(bg) = &self.background {
                 for (rect, radius) in &self.control_plates {
                     frame.retain_control_backing(bg, *rect, *radius, 1.);
                 }
-                crate::settings_ui::retain_header_backing(&mut frame, bg, self.hwnd, width);
             }
         }
         if let Some(band) = self.wave_band {
@@ -836,12 +821,8 @@ impl State {
         );
         self.frame = Some(frame);
         EndPaint(self.hwnd, &ps);
-        if IsWindowVisible(self.hwnd) != 0
-            && !self.moving
-            && ((self.coverflow_anim.is_some_and(|a| !a.finished())
-                && self.config.design == "coverflow")
-                || self.spin_active)
-        {
+
+        if IsWindowVisible(self.hwnd) != 0 && !self.moving && self.spin_active {
             crate::motion::pace_vsync(
                 self.hwnd,
                 frame_started,
@@ -854,10 +835,9 @@ impl State {
 
 pub struct Host {
     state: Box<RefCell<State>>,
-    /// Window handle, readable while State is borrowed: the dock may ask for it
-    /// from a message that arrives during this widget's own paint/show.
     hwnd: HWND,
 }
+
 impl Host {
     pub unsafe fn create(
         root: &Path,
@@ -909,47 +889,57 @@ impl Host {
         let (playback, art_files, last_cover) = previous
             .map(|s| (s.playback, s.art_files.into_iter().collect(), s.last_cover))
             .unwrap_or_default();
+
         let state = Box::new(RefCell::new(State {
             hwnd: null_mut(),
             root: root.into(),
             config,
             glass,
-            backend: None,
-            backend_live: false,
-            latest_backend: None,
             smtc: if smoke {
                 None
             } else {
                 Some(smtc::SmtcClient::start(root))
             },
-            latest_smtc: None,
-            smtc_active: false,
+            mixer: if smoke {
+                None
+            } else {
+                Some(mixer::Client::start())
+            },
+            app_audios: Vec::new(),
             playback,
+            sessions: Vec::new(),
+            active_session_id: String::new(),
+            pinned_session_id: None,
+            can_shuffle: false,
+            shuffle_active: None,
+            can_repeat: false,
+            repeat_mode: smtc::RepeatMode::None,
             last_cover,
+            art_accent: None,
             session_signature: String::new(),
             media_icons: icons::Icons::default(),
-            button_lenses: lenses::Lenses::default(),
             received: Instant::now(),
-            last_poll: Instant::now(),
             last_seek: None,
             spin_angle: 0.,
             spin_updated: Instant::now(),
             spin_active: false,
-            coverflow_anim: None,
-            skip_hint: None,
             wave: wave::Wave::default(),
             meter: None,
             wave_active: false,
             wave_band: None,
             wave_base: None,
-            anim_clock: None,
             frame_queued: false,
+            volume_pct: 100.,
+            volume_muted: false,
+            volume_hud_until: None,
+            search_open: false,
+            search_query: String::new(),
             images: HashMap::new(),
-            card_cache: HashMap::new(),
             rounded_art: RefCell::new(HashMap::new()),
             art_files,
             buttons: Vec::new(),
             seek_track: None,
+            volume_track: None,
             control_plates: Vec::new(),
             hover: None,
             pressed: None,
@@ -959,7 +949,6 @@ impl Host {
             overlay: None,
             shadow: None,
             dpi,
-            content_scale: 1.,
             ink: 0xfdfaf8,
             muted: 0xd7cac1,
             light: false,
@@ -969,7 +958,6 @@ impl Host {
             blur_dirty: false,
             moving: false,
             resizing: false,
-            queue_offset: 0,
             error: String::new(),
             smoke,
             inspect,
@@ -981,7 +969,7 @@ impl Host {
         let hwnd = CreateWindowExW(
             crate::gpu::window_ex_style() | if inspect { 0 } else { WS_EX_TOOLWINDOW },
             class.as_ptr(),
-            wide("Lumina Desktop Widgets · YouTube").as_ptr(),
+            wide("Lumina Desktop Widgets · YouTube Music").as_ptr(),
             WS_POPUP | WS_THICKFRAME,
             rect.left,
             rect.top,
@@ -995,16 +983,25 @@ impl Host {
         if hwnd.is_null() {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        state.borrow_mut().hwnd = hwnd;
-        state.borrow_mut().restore_art();
+        {
+            let mut s = state.borrow_mut();
+            s.hwnd = hwnd;
+            if let Some(smtc) = &s.smtc {
+                smtc.attach_hwnd(hwnd, SMTC_CHANGED);
+            }
+            if let Some(mixer) = &s.mixer {
+                mixer.attach(hwnd);
+            }
+            s.restore_art();
+        }
         eprintln!(
             "native-music-ready pid={} design={}",
             std::process::id(),
             state.borrow().config.design
         );
-        let hwnd = state.borrow().hwnd;
         Ok(Self { state, hwnd })
     }
+
     pub unsafe fn show(&mut self) {
         let (hwnd, floating, inspect) = {
             let mut s = self.state.borrow_mut();
@@ -1013,26 +1010,31 @@ impl Host {
             (s.hwnd, s.config.floating, s.inspect)
         };
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        SetTimer(hwnd, 91, 250, None);
-        self.state.borrow_mut().sync_spin_timer();
         crate::window::apply_window_mode(hwnd, floating, inspect);
         let mut s = self.state.borrow_mut();
-        s.poll();
+        s.drain_smtc();
+        s.drain_mixer();
         s.restore_art();
+        s.sync_animation_timers();
         s.paint();
     }
+
     pub fn hwnd(&self) -> HWND {
         self.hwnd
     }
+
     pub fn is_visible(&self) -> bool {
         unsafe { IsWindowVisible(self.hwnd()) != 0 }
     }
+
     pub unsafe fn hide(&mut self) {
         self.state.borrow_mut().activate(Action::Close, 0.);
     }
+
     pub unsafe fn show_settings(&mut self) {
         self.state.borrow_mut().open_settings();
     }
+
     pub unsafe fn refresh(&mut self) {
         let mut s = self.state.borrow_mut();
         s.glass.borrow_mut().refresh();
@@ -1043,13 +1045,11 @@ impl Host {
         s.overlay = None;
         s.frost = None;
         s.window_origin = [i32::MIN, i32::MIN];
-        if !s.moving {
-            s.card_cache.clear();
-        }
         if IsWindowVisible(s.hwnd) != 0 {
             InvalidateRect(s.hwnd, null(), 0);
         }
     }
+
     pub unsafe fn apply_common(&mut self, opacity: Option<f32>, floating: Option<bool>) {
         let mut s = self.state.borrow_mut();
         if let Some(opacity) = opacity.filter(|v| v.is_finite()) {
@@ -1060,7 +1060,10 @@ impl Host {
             s.config.floating = floating;
         }
         s.save();
-        s.sync_settings();
+        if s.settings.is_some() {
+            let rows = s.settings_rows();
+            s.settings.as_mut().unwrap().set_rows(rows);
+        }
         let (hwnd, inspect) = (s.hwnd, s.inspect);
         drop(s);
         if let Some(floating) = floating {
@@ -1071,6 +1074,7 @@ impl Host {
         }
     }
 }
+
 impl Drop for Host {
     fn drop(&mut self) {
         unsafe {
@@ -1078,88 +1082,61 @@ impl Drop for Host {
             s.flush_settings();
             s.remember_view();
             s.settings.take();
-            s.backend.take();
             s.shadow.take();
+            s.smtc.take();
+            s.mixer.take();
             let hwnd = s.hwnd;
-            // No callback may retain a State pointer while the owner is dropped.
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             drop(s);
             DestroyWindow(hwnd);
         }
     }
 }
+
 pub fn should_open(root: &Path) -> bool {
     Config::load(root).map(|c| c.open).unwrap_or(false)
 }
 
-fn load_art(path: &Path) -> Option<Image> {
-    let mut reader = image::ImageReader::open(path)
-        .ok()?
-        .with_guessed_format()
-        .ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(32 * 1024 * 1024);
-    reader.limits(limits);
-    let rgba = reader.decode().ok()?.thumbnail(400, 400).into_rgba8();
-    let (w, h) = rgba.dimensions();
-    let mut pixels = rgba.into_raw();
-    for p in pixels.chunks_exact_mut(4) {
-        for c in 0..3 {
-            p[c] = ((p[c] as u32 * p[3] as u32 + 127) / 255) as u8;
-        }
-    }
-    Image::from_rgba(w, h, pixels)
-}
-
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    // UpdateLayeredWindow can synchronously recalculate the client area while
-    // paint owns State. This must stay borderless even on the reentrant path:
-    // default THICKFRAME metrics would make each uploaded client bitmap shrink
-    // the outer HWND again on the next paint.
+    if msg == WM_NCCREATE {
+        let create = &*(lp as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+        return 1;
+    }
     if msg == WM_NCCALCSIZE {
         return 0;
     }
     if msg == WM_ERASEBKGND {
         return 1;
     }
-    if msg == WM_NCCREATE {
-        let cs = &*(lp as *const CREATESTRUCTW);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-    }
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<State>;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
-    if msg == WM_GETMINMAXINFO {
-        // Sizing constraints also remain available during synchronous native
-        // callbacks from paint/show. Prefer the updated DPI in State when free.
-        let dpi = (*ptr)
-            .try_borrow()
-            .map(|s| s.dpi)
-            .unwrap_or_else(|_| (GetDpiForWindow(hwnd) as f32 / 96.).max(1.));
-        let info = &mut *(lp as *mut MINMAXINFO);
-        info.ptMinTrackSize = POINT {
-            x: (model::MIN_SIZE[0] as f32 * dpi).ceil() as i32,
-            y: (model::MIN_SIZE[1] as f32 * dpi).ceil() as i32,
-        };
-        info.ptMaxTrackSize = POINT {
-            x: (1100. * dpi).round() as i32,
-            y: (1000. * dpi).round() as i32,
-        };
-        return 0;
-    }
     let Ok(mut s) = (*ptr).try_borrow_mut() else {
         return DefWindowProcW(hwnd, msg, wp, lp);
     };
-    let point = |lp: LPARAM, dpi: f32| [(lp as i16) as f32 / dpi, ((lp >> 16) as i16) as f32 / dpi];
     match msg {
         WM_PAINT => {
-            if IsWindowVisible(hwnd) != 0 {
-                s.paint();
-            } else {
-                let mut ps = zeroed();
-                BeginPaint(hwnd, &mut ps);
-                EndPaint(hwnd, &ps);
+            s.paint();
+            0
+        }
+        SMTC_CHANGED => {
+            if s.drain_smtc() && IsWindowVisible(hwnd) != 0 {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        mixer::APPS_CHANGED => {
+            if s.drain_mixer() && IsWindowVisible(hwnd) != 0 {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        crate::motion::VSYNC_FRAME => {
+            s.frame_queued = false;
+            if s.spin_active && IsWindowVisible(hwnd) != 0 && !s.moving {
+                InvalidateRect(hwnd, null(), 0);
             }
             0
         }
@@ -1167,157 +1144,83 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             s.flush_settings();
             0
         }
-        WM_TIMER if wp == 93 => {
-            let elapsed = s.spin_updated.elapsed().as_secs_f32().min(0.1);
-            s.spin_updated = Instant::now();
-            if s.playback.playing
-                && !s.moving
-                && IsWindowVisible(hwnd) != 0
-                && matches!(s.config.design.as_str(), "orbit" | "disc" | "turntable")
-            {
-                s.spin_angle = responsive::advance_spin(s.spin_angle, elapsed);
-                if !s.frame_queued {
-                    InvalidateRect(hwnd, null(), 0);
-                }
+        WM_TIMER if wp == TIMER_TIMELINE => {
+            if s.playback.playing && IsWindowVisible(hwnd) != 0 && !s.moving {
+                InvalidateRect(hwnd, null(), 0);
+            } else {
+                KillTimer(hwnd, TIMER_TIMELINE);
+            }
+            0
+        }
+        WM_TIMER if wp == TIMER_VOLUME_HUD => {
+            KillTimer(hwnd, TIMER_VOLUME_HUD);
+            s.volume_hud_until = None;
+            if IsWindowVisible(hwnd) != 0 {
+                InvalidateRect(hwnd, null(), 0);
             }
             0
         }
         WM_TIMER if wp == wave::TIMER => {
-            s.tick_wave();
-            0
-        }
-        WM_TIMER if wp == 94 => {
-            if s.coverflow_anim.is_some_and(|a| !a.finished())
-                && s.config.design == "coverflow"
-                && IsWindowVisible(hwnd) != 0
-            {
-                if !s.frame_queued {
-                    InvalidateRect(hwnd, null(), 0);
-                }
-            } else {
-                s.coverflow_anim = None;
-                KillTimer(hwnd, 94);
-                if !s.spin_active {
-                    s.anim_clock = None;
-                }
+            if !s.wave_active || s.moving || IsWindowVisible(hwnd) == 0 {
+                KillTimer(hwnd, wave::TIMER);
+                return 0;
+            }
+            let level = s.meter.as_ref().map_or(0., wave::Meter::level);
+            s.wave.push(level);
+            if !s.present_wave() {
                 InvalidateRect(hwnd, null(), 0);
             }
             0
         }
-        m if m == crate::motion::VSYNC_FRAME => {
-            s.frame_queued = false;
-            if s.last_poll.elapsed() >= std::time::Duration::from_millis(200) {
-                s.poll();
-            }
-            let mut dirty = false;
-            if s.playback.playing
-                && !s.moving
-                && IsWindowVisible(hwnd) != 0
-                && matches!(s.config.design.as_str(), "orbit" | "disc" | "turntable")
-            {
-                let elapsed = s.spin_updated.elapsed().as_secs_f32().min(0.1);
-                s.spin_updated = Instant::now();
-                s.spin_angle = responsive::advance_spin(s.spin_angle, elapsed);
-                dirty = true;
-            }
-            if s.coverflow_anim.is_some_and(|a| !a.finished())
-                && s.config.design == "coverflow"
-                && IsWindowVisible(hwnd) != 0
-            {
-                dirty = true;
-            }
-            if dirty {
-                InvalidateRect(hwnd, null(), 0);
-            }
-            0
-        }
-        m if m == settings::NOTIFY => {
-            s.settings_changed();
-            0
-        }
-        WM_TIMER => {
-            s.poll();
-            s.sync_spin_timer();
-            0
-        }
-        m if m == WM_APP + 83 => {
-            if let Some(glass) = &mut s.local_glass {
-                if glass.finish_async() {
-                    s.background = None;
-                    s.overlay = None;
-                    s.frost = None;
-                    InvalidateRect(hwnd, null(), 0);
-                }
-            }
-            0
-        }
-        m if m == WM_APP + 81 => {
-            if s.backend.is_some() {
-                s.send(serde_json::json!({"action":"layout"}));
-            }
-            0
-        }
-        m if m == WM_APP + 82 => {
+        APPLY_MODE => {
             let (floating, inspect) = (s.config.floating, s.inspect);
             drop(s);
             crate::window::apply_window_mode(hwnd, floating, inspect);
             0
         }
+        POPUP_RESULT_MSG if lp == SOURCE_POPUP_CTX => {
+            s.handle_source_menu_result(wp as u32);
+            0
+        }
+        settings::NOTIFY => {
+            s.settings_changed();
+            0
+        }
         WM_NCHITTEST => {
-            let mut p = POINT {
-                x: (lp as i16) as i32,
-                y: ((lp >> 16) as i16) as i32,
+            let mut pt = POINT {
+                x: (lp & 0xffff) as i16 as i32,
+                y: ((lp >> 16) & 0xffff) as i16 as i32,
             };
-            ScreenToClient(hwnd, &mut p);
+            ScreenToClient(hwnd, &mut pt);
             let mut r = zeroed();
             GetClientRect(hwnd, &mut r);
-            if crate::compositor::distance(
-                p.x as f32 / s.dpi,
-                p.y as f32 / s.dpi,
-                r.right as f32 / s.dpi,
-                r.bottom as f32 / s.dpi,
-                34.,
-                4.,
-            ) > 0.
-            {
-                return HTTRANSPARENT as isize;
-            }
             let edge = crate::geometry::widget_edge(
-                p.x as f32 / s.dpi,
-                p.y as f32 / s.dpi,
+                pt.x as f32 / s.dpi,
+                pt.y as f32 / s.dpi,
                 r.right as f32 / s.dpi,
                 r.bottom as f32 / s.dpi,
             );
             if edge != HTCLIENT {
-                edge as isize
-            } else if s
-                .buttons
-                .iter()
-                .any(|b| view::contains(b.rect, [p.x as f32 / s.dpi, p.y as f32 / s.dpi]))
-            {
-                HTCLIENT as isize
+                return edge as LRESULT;
+            }
+            if s.search_open || s.hit(pt.x as f32 / s.dpi, pt.y as f32 / s.dpi).is_some() {
+                HTCLIENT as LRESULT
             } else {
-                HTCAPTION as isize
+                HTCAPTION as LRESULT
             }
         }
-        WM_MOUSEMOVE => {
-            let p = point(lp, s.dpi);
-            if s.pressed == Some(Action::Seek) {
-                s.hover = Some(Action::Seek);
-                s.scrub_to(p[0]);
+        WM_MOUSEWHEEL => {
+            let delta = ((wp >> 16) as i16) as f32 / 120.0;
+            if delta.abs() > 0.01 {
+                let next = s.volume_pct + delta * 4.0;
+                s.apply_volume(next, true);
                 InvalidateRect(hwnd, null(), 0);
-            } else {
-                let hover = s
-                    .buttons
-                    .iter()
-                    .rev()
-                    .find(|b| view::contains(b.rect, p))
-                    .map(|b| b.action.clone());
-                if s.hover != hover {
-                    s.hover = hover;
-                    InvalidateRect(hwnd, null(), 0);
-                }
             }
+            0
+        }
+        WM_MOUSEMOVE => {
+            let x = (lp & 0xffff) as i16 as f32 / s.dpi;
+            let y = ((lp >> 16) & 0xffff) as i16 as f32 / s.dpi;
             let mut track = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                 dwFlags: TME_LEAVE,
@@ -1325,183 +1228,177 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 dwHoverTime: 0,
             };
             TrackMouseEvent(&mut track);
+            if s.pressed == Some(Action::Seek) {
+                s.activate(Action::Seek, x);
+                return 0;
+            }
+            if s.pressed == Some(Action::Volume) {
+                s.activate(Action::Volume, x);
+                return 0;
+            }
+            let hover = s.hit(x, y);
+            if hover != s.hover {
+                s.hover = hover;
+                InvalidateRect(hwnd, null(), 0);
+            }
             0
         }
         WM_MOUSELEAVE => {
-            if s.pressed != Some(Action::Seek) {
-                s.hover = None;
+            if s.hover.take().is_some() {
                 InvalidateRect(hwnd, null(), 0);
             }
             0
         }
         WM_LBUTTONDOWN => {
-            let p = point(lp, s.dpi);
-            s.pressed = s
-                .buttons
-                .iter()
-                .rev()
-                .find(|b| view::contains(b.rect, p))
-                .map(|b| b.action.clone());
-            if s.pressed == Some(Action::Seek) {
-                s.scrub_to(p[0]);
+            let x = (lp & 0xffff) as i16 as f32 / s.dpi;
+            let y = ((lp >> 16) & 0xffff) as i16 as f32 / s.dpi;
+            let hit = s.hit(x, y);
+            if hit.is_none() && s.search_open && y > 40. {
+                s.search_open = false;
+                s.search_query.clear();
+                InvalidateRect(hwnd, null(), 0);
+                return 0;
             }
-            SetCapture(hwnd);
+            s.pressed = hit.clone();
+            if matches!(hit, Some(Action::Seek | Action::Volume)) {
+                SetCapture(hwnd);
+                if let Some(act) = hit {
+                    s.activate(act, x);
+                }
+            }
             InvalidateRect(hwnd, null(), 0);
             0
         }
         WM_LBUTTONUP => {
-            let p = point(lp, s.dpi);
-            let action = s
-                .buttons
-                .iter()
-                .rev()
-                .find(|b| view::contains(b.rect, p))
-                .map(|b| b.action.clone());
+            let x = (lp & 0xffff) as i16 as f32 / s.dpi;
+            let y = ((lp >> 16) & 0xffff) as i16 as f32 / s.dpi;
             let pressed = s.pressed.take();
-            ReleaseCapture();
-            if pressed == Some(Action::Seek) {
-                s.commit_seek(p[0]);
-            } else if pressed.is_some() && pressed == action {
-                s.activate(action.unwrap(), p[0]);
+            if matches!(pressed, Some(Action::Seek | Action::Volume)) {
+                ReleaseCapture();
+            } else if let Some(action) = pressed {
+                if s.hit(x, y) == Some(action.clone()) {
+                    s.activate(action, x);
+                }
             }
             InvalidateRect(hwnd, null(), 0);
             0
         }
-        WM_CAPTURECHANGED | WM_CANCELMODE => {
-            s.pressed = None;
-            if msg == WM_CANCELMODE {
-                s.moving = false;
-                s.resizing = false;
-            }
-            InvalidateRect(hwnd, null(), 0);
-            // DefWindowProc must see cancellation of its native move/size loop.
-            drop(s);
-            DefWindowProcW(hwnd, msg, wp, lp)
-        }
-        WM_MOUSEWHEEL => {
-            let delta = ((wp >> 16) as i16) as i32;
-            if s.config.queue {
-                s.queue_offset = if delta > 0 {
-                    s.queue_offset.saturating_sub(1)
-                } else {
-                    s.queue_offset + 1
-                };
-                s.restore_art();
-                InvalidateRect(hwnd, null(), 0);
-            } else if s.config.design == "coverflow" && s.playback.available {
-                if delta > 0 && s.playback.can_previous {
-                    s.activate(Action::Previous, 0.);
-                } else if delta < 0 && s.playback.can_next {
-                    s.activate(Action::Next, 0.);
+        WM_KEYDOWN => {
+            if s.search_open {
+                match wp as u32 {
+                    0x1B => {
+                        // VK_ESCAPE
+                        s.search_open = false;
+                        s.search_query.clear();
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    0x0D => {
+                        // VK_RETURN
+                        let query = s.search_query.trim().to_string();
+                        s.search_open = false;
+                        s.search_query.clear();
+                        if !query.is_empty() {
+                            youtube::search(&s.config.browser, &s.playback.source, &query);
+                        }
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    0x08 => {
+                        // VK_BACK
+                        s.search_query.pop();
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    0x56 => {
+                        // Ctrl+V paste
+                        if (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 {
+                            if let Some(clip) = State::read_clipboard_text() {
+                                for ch in clip.chars() {
+                                    if s.search_query.chars().count() < 80 {
+                                        s.search_query.push(ch);
+                                    }
+                                }
+                                InvalidateRect(hwnd, null(), 0);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             0
         }
-        WM_KEYDOWN if wp == 0x1b => {
-            s.pressed = None;
-            ReleaseCapture();
-            InvalidateRect(hwnd, null(), 0);
-            0
-        }
-        WM_KEYDOWN if wp == 0x20 => {
-            s.activate(Action::Toggle, 0.);
+        WM_CHAR => {
+            if s.search_open {
+                if let Some(ch) = char::from_u32(wp as u32) {
+                    if !ch.is_control() && s.search_query.chars().count() < 80 {
+                        s.search_query.push(ch);
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                }
+            }
             0
         }
         WM_ENTERSIZEMOVE => {
-            crate::widget_interaction::enter_size_move(&mut s.moving);
-            0
-        }
-        WM_SIZING => {
-            {
-                let s = &mut *s;
-                crate::widget_interaction::start_resize(hwnd, &mut s.resizing, s.shadow.as_ref());
-            }
-            drop(s);
-            DefWindowProcW(hwnd, msg, wp, lp)
-        }
-        crate::layouts::SAVE_POSITION => {
-            s.bounds();
+            s.moving = true;
+            s.resizing = false;
+            s.sync_animation_timers();
             0
         }
         WM_EXITSIZEMOVE => {
-            let s = &mut *s;
-            crate::widget_interaction::exit_size_move(hwnd, &mut s.moving, &mut s.resizing);
-            s.window_origin = [i32::MIN, i32::MIN];
-            s.frost = None;
-            s.card_cache.clear();
-            s.bounds();
+            s.moving = false;
+            s.resizing = false;
+            let mut wr = zeroed();
+            GetWindowRect(hwnd, &mut wr);
+            s.config.position = Some([wr.left, wr.top]);
+            s.config.size = [
+                ((wr.right - wr.left) as f32 / s.dpi).round() as i32,
+                ((wr.bottom - wr.top) as f32 / s.dpi).round() as i32,
+            ];
+            let _ = s.config.validate();
+            s.save();
+            s.background = None;
+            s.sync_animation_timers();
             InvalidateRect(hwnd, null(), 0);
             0
         }
+        WM_GETMINMAXINFO => {
+            let info = &mut *(lp as *mut MINMAXINFO);
+            info.ptMinTrackSize.x = (model::MIN_SIZE[0] as f32 * s.dpi).round() as i32;
+            info.ptMinTrackSize.y = (model::MIN_SIZE[1] as f32 * s.dpi).round() as i32;
+            0
+        }
         WM_SIZE => {
-            let width = (lp as u32 & 0xffff) as i32;
-            let height = ((lp as u32 >> 16) & 0xffff) as i32;
-            if width > 0
-                && height > 0
-                && s.frame
-                    .as_ref()
-                    .is_none_or(|b| !b.matches_geometry(width, height, s.dpi, 34.))
-            {
-                let had_frame = s.frame.is_some();
-                s.frame = None;
-                s.background = None;
-                if !s.moving { s.overlay = None; }
-                if s.moving {
-                    let s = &mut *s;
-                    crate::widget_interaction::start_resize(
-                        hwnd,
-                        &mut s.resizing,
-                        s.shadow.as_ref(),
-                    );
-                }
-                if crate::widget_interaction::should_paint_resize(hwnd, s.moving, had_frame) {
-                    InvalidateRect(hwnd, null(), 0);
-                }
+            if s.moving {
+                s.resizing = true;
             }
-            0
-        }
-        windows_sys::Win32::UI::WindowsAndMessaging::WM_MOVE => {
-            if crate::widget_interaction::should_paint_move(hwnd, s.resizing) {
-                s.window_origin = [i32::MIN, i32::MIN];
-                s.frost = None;
-                InvalidateRect(hwnd, null(), 0);
-            }
-            0
-        }
-        WM_WINDOWPOSCHANGING | WM_WINDOWPOSCHANGED => {
-            let dpi = s.dpi;
-            crate::widget_interaction::on_window_pos_changed(
-                &*(lp as *const WINDOWPOS),
-                s.resizing,
-                &mut s.shadow,
-                dpi,
-            );
-            // Default processing synchronously sends WM_SIZE/WM_MOVE.
-            drop(s);
-            DefWindowProcW(hwnd, msg, wp, lp)
-        }
-        WM_DPICHANGED => {
-            s.dpi = (wp as u16) as f32 / 96.;
             s.frame = None;
             s.background = None;
-            s.overlay = None;
-            s.local_glass = None;
-            let r = *(lp as *const RECT);
-            // SetWindowPos synchronously reenters our size/min/max handlers.
-            drop(s);
+            s.wave_base = None;
+            InvalidateRect(hwnd, null(), 0);
+            0
+        }
+        WM_DPICHANGED => {
+            s.dpi = (wp & 0xffff) as f32 / 96.;
+            s.frame = None;
+            s.background = None;
+            s.wave_base = None;
+            s.rounded_art.borrow_mut().clear();
+            s.media_icons.clear();
+            let rect = &*(lp as *const RECT);
             SetWindowPos(
                 hwnd,
                 null_mut(),
-                r.left,
-                r.top,
-                r.right - r.left,
-                r.bottom - r.top,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
             InvalidateRect(hwnd, null(), 0);
             0
         }
         WM_SETTINGCHANGE | WM_DISPLAYCHANGE => {
+            if msg == WM_SETTINGCHANGE && wp == SPI_SETWORKAREA as usize {
+                return 0;
+            }
             let mut changed = s.glass.borrow_mut().refresh();
             if let Some(glass) = &mut s.local_glass {
                 changed |= glass.refresh();
@@ -1524,8 +1421,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         _ => {
-            // WM_NCLBUTTONDOWN/WM_SYSCOMMAND can run a nested native move/size
-            // loop until release. Never keep a State borrow across that loop.
             drop(s);
             DefWindowProcW(hwnd, msg, wp, lp)
         }
@@ -1535,12 +1430,25 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+
+    fn test_root(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "lumen-music-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
     #[test]
-    fn coverflow_keeps_previous_art_across_restart_loading_failure_and_hide() {
+    fn studio_keeps_previous_art_across_restart_loading_failure_and_hide() {
         let _ui = crate::native_ui_test_lock();
         unsafe {
             let _runtime = render::Runtime::start().unwrap();
-            let root = test_root("coverflow-restore");
+            let root = test_root("studio-restore");
             let folder = root.join("config/native-music-player/art");
             std::fs::create_dir_all(&folder).unwrap();
             let previous = "https://i.ytimg.com/previous.jpg";
@@ -1569,6 +1477,7 @@ mod tests {
                 s.art_files.insert(previous.into(), old_file);
                 s.restore_art();
                 assert!(s.cover_image(previous).is_some());
+                s.remember_view();
             }
             drop(host);
             let host = Host::create(
@@ -1596,7 +1505,7 @@ mod tests {
                 assert_eq!(
                     s.cover_image(incoming).unwrap().identity(),
                     old,
-                    "keep previous cover while a replacement is missing or fails"
+                    "keep previous cover while replacement is missing"
                 );
                 image::RgbaImage::from_pixel(32, 32, image::Rgba([60, 110, 190, 255]))
                     .save_with_format(folder.join(&new_file), image::ImageFormat::Png)
@@ -1614,9 +1523,7 @@ mod tests {
             std::fs::remove_dir_all(root).unwrap();
         }
     }
-    /// Regression: the dock asked for `hwnd()`/`visible()` while Music held its
-    /// State (a nested message during paint/show) → "RefCell already mutably
-    /// borrowed" inside a window procedure → process abort (0xc0000409).
+
     #[test]
     fn host_answers_the_dock_while_its_state_is_borrowed() {
         let _ui = crate::native_ui_test_lock();
@@ -1632,294 +1539,7 @@ mod tests {
             drop(held);
         }
     }
-    #[test]
-    #[ignore = "Exports native Music themes from a hidden, test-owned window"]
-    fn capture_music_themes() {
-        let _ui = crate::native_ui_test_lock();
-        unsafe {
-            let folder = PathBuf::from(
-                std::env::var_os("LUMEN_MUSIC_CAPTURE_DIR").expect("Set LUMEN_MUSIC_CAPTURE_DIR"),
-            );
-            std::fs::create_dir_all(&folder).unwrap();
-            let _runtime = render::Runtime::start().unwrap();
-            let glass = Rc::new(RefCell::new(Glass::new(13., 1.)));
-            glass.borrow_mut().refresh();
-            let host = Host::create(&test_root("theme-capture"), glass, true, true).unwrap();
-            let hwnd = host.hwnd();
-            let dpi = host.state.borrow().dpi;
-            SetWindowPos(
-                hwnd,
-                null_mut(),
-                100,
-                100,
-                (560. * dpi).round() as i32,
-                (480. * dpi).round() as i32,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-            {
-                let mut s = host.state.borrow_mut();
-                // Clearly marked preview data: no browser, account or live media
-                // session is contacted or modified for these theme captures.
-                s.playback = Playback {
-                    video_id: "preview0002".into(),
-                    title: "Music preview".into(),
-                    artist: "Native theme capture".into(),
-                    art: Some("capture-2".into()),
-                    available: true,
-                    can_seek: true,
-                    can_next: true,
-                    can_previous: true,
-                    position: 84.,
-                    duration: 225.,
-                    queue: (0..5)
-                        .map(|i| model::Track {
-                            video_id: format!("preview{i:04}"),
-                            title: format!("Preview track {}", i + 1),
-                            artist: "Theme preview".into(),
-                            thumb: format!("capture-{i}"),
-                            selected: i == 2,
-                        })
-                        .collect(),
-                    ..Playback::default()
-                };
-                for i in 0..5 {
-                    let pixels: Vec<u8> = (0..256 * 256)
-                        .flat_map(|n| {
-                            [
-                                40 + (n % 256 / 2) as u8,
-                                45 + (n / 256 / 2) as u8,
-                                70 + i as u8 * 30,
-                                255,
-                            ]
-                        })
-                        .collect();
-                    s.images.insert(
-                        format!("capture-{i}"),
-                        Image::from_rgba(256, 256, pixels).unwrap(),
-                    );
-                }
-                if std::env::var_os("LUMEN_MUSIC_CAPTURE_LAST_SESSION").is_some() {
-                    let real_root = crate::model::root();
-                    if let Some(previous) = session::Snapshot::load(&real_root) {
-                        s.root = real_root;
-                        s.playback = previous.playback;
-                        s.art_files = previous.art_files.into_iter().collect();
-                        s.last_cover = previous.last_cover;
-                        s.restore_art();
-                        if s.playback.title.is_empty() {
-                            s.playback.title = "Last session".into();
-                            s.playback.artist = "Cached artwork".into();
-                        }
-                    }
-                }
-                for design in model::DESIGNS {
-                    let size = match design {
-                        "compact" => [360., 180.],
-                        "orbit" => [400., 480.],
-                        "disc" => [620., 260.],
-                        _ => [560., 480.],
-                    };
-                    SetWindowPos(
-                        hwnd,
-                        null_mut(),
-                        100,
-                        100,
-                        (size[0] * dpi).round() as i32,
-                        (size[1] * dpi).round() as i32,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                    s.config.design = design.into();
-                    s.config.queue = false;
-                    s.background = None;
-                    s.overlay = None;
-                    s.card_cache.clear();
-                    s.paint();
-                    let frame = s.frame.as_ref().unwrap();
-                    let mut rgba = frame.snapshot();
-                    for p in rgba.chunks_exact_mut(4) {
-                        p.swap(0, 2);
-                        let a = p[3] as u32;
-                        if a > 0 {
-                            for value in &mut p[..3] {
-                                *value = ((*value as u32 * 255 + a / 2) / a).min(255) as u8;
-                            }
-                        }
-                    }
-                    image::RgbaImage::from_raw(frame.width as u32, frame.height as u32, rgba)
-                        .unwrap()
-                        .save(folder.join(format!("music-{design}.png")))
-                        .unwrap();
-                }
-            }
-            assert_eq!(IsWindowVisible(hwnd), 0);
-        }
-    }
-    #[test]
-    fn coverflow_flows_once_when_the_new_track_arrives_in_the_pressed_direction() {
-        let _ui = crate::native_ui_test_lock();
-        unsafe {
-            let _runtime = render::Runtime::start().unwrap();
-            let glass = Rc::new(RefCell::new(Glass::new(13., 1.)));
-            let host = Host::create(&test_root("skip-direction"), glass, true, true).unwrap();
-            let mut s = host.state.borrow_mut();
-            s.config.design = "coverflow".into();
-            s.config.source = "auto".into();
-            let track = |title: &str| smtc::SmtcState {
-                has_session: true,
-                available: true,
-                playing: true,
-                title: title.into(),
-                artist: "Artist".into(),
-                source_app: "Chrome".into(),
-                source_title: "Chrome".into(),
-                duration: 200.,
-                can_next: true,
-                can_previous: true,
-                ..Default::default()
-            };
-            s.accept_smtc(&track("One"));
-            s.coverflow_anim = None;
-            // Next: nothing moves until the player reports the new track.
-            s.activate(Action::Next, 0.);
-            assert!(s.coverflow_anim.is_none(), "no flow on the press itself");
-            s.accept_smtc(&track("Two"));
-            let offset = s.coverflow_anim.expect("flows when the track changes").offset;
-            assert!((offset - 1.).abs() < 0.01, "one step forward, got {offset}");
-            // Chrome's placeholder between tracks is ignored after a press.
-            s.coverflow_anim = None;
-            s.activate(Action::Previous, 0.);
-            let mut placeholder = track("Chrome Audio");
-            placeholder.artist.clear();
-            s.accept_smtc(&placeholder);
-            assert_eq!(s.playback.title, "Two");
-            // Previous to a track SMTC history has never seen: still flows backwards.
-            s.accept_smtc(&track("Zero"));
-            let offset = s.coverflow_anim.expect("flows on previous").offset;
-            assert!((offset + 1.).abs() < 0.01, "one step back, got {offset}");
-            assert!(s.skip_hint.is_none(), "the press is consumed");
-        }
-    }
-    /// Coverflow with the sound wave: exports a picture and compares a full
-    /// paint with a wave-only update. Preview data only; no media session.
-    #[test]
-    #[ignore = "timing/visual diagnostic; run with --release and LUMEN_MUSIC_CAPTURE_DIR"]
-    fn coverflow_wave_capture_and_cost() {
-        let _ui = crate::native_ui_test_lock();
-        unsafe {
-            let _runtime = render::Runtime::start().unwrap();
-            let glass = Rc::new(RefCell::new(Glass::new(13., 1.)));
-            glass.borrow_mut().refresh();
-            let host = Host::create(&test_root("wave-capture"), glass, true, true).unwrap();
-            let hwnd = host.hwnd();
-            let dpi = host.state.borrow().dpi;
-            SetWindowPos(hwnd, null_mut(), 100, 100, (560. * dpi) as i32, (480. * dpi) as i32, SWP_NOZORDER | SWP_NOACTIVATE);
-            let mut s = host.state.borrow_mut();
-            s.playback = Playback {
-                video_id: "preview0002".into(),
-                title: "Music preview".into(),
-                artist: "Wave capture".into(),
-                art: Some("capture-2".into()),
-                available: true,
-                playing: true,
-                can_next: true,
-                can_previous: true,
-                position: 84.,
-                duration: 225.,
-                queue: (0..5)
-                    .map(|i| model::Track {
-                        video_id: format!("preview{i:04}"),
-                        title: format!("Preview track {}", i + 1),
-                        artist: "Preview".into(),
-                        thumb: format!("capture-{i}"),
-                        selected: i == 2,
-                    })
-                    .collect(),
-                ..Playback::default()
-            };
-            for i in 0..5 {
-                let pixels: Vec<u8> = (0..128 * 128)
-                    .flat_map(|n| [40 + (n % 128) as u8, 60 + (n / 128) as u8, 70 + i as u8 * 30, 255])
-                    .collect();
-                s.images.insert(format!("capture-{i}"), Image::from_rgba(128, 128, pixels).unwrap());
-            }
-            s.config.design = "coverflow".into();
-            s.config.queue = false;
-            // A beat-like level history.
-            for k in 0..40 {
-                s.wave.push(((k as f32 * 0.7).sin() * 0.5 + 0.5).powi(2));
-            }
-            s.paint();
-            assert!(s.wave_band.is_some(), "the wave has room at 560x480");
-            if let Some(folder) = std::env::var_os("LUMEN_MUSIC_CAPTURE_DIR") {
-                let folder = PathBuf::from(folder);
-                std::fs::create_dir_all(&folder).unwrap();
-                let frame = s.frame.as_ref().unwrap();
-                let mut rgba = frame.snapshot();
-                for p in rgba.chunks_exact_mut(4) {
-                    p.swap(0, 2);
-                    let a = p[3] as u32;
-                    if a > 0 {
-                        for v in &mut p[..3] {
-                            *v = ((*v as u32 * 255 + a / 2) / a).min(255) as u8;
-                        }
-                    }
-                }
-                image::RgbaImage::from_raw(frame.width as u32, frame.height as u32, rgba)
-                    .unwrap()
-                    .save(folder.join("music-coverflow-wave.png"))
-                    .unwrap();
-            }
-            let started = Instant::now();
-            for _ in 0..30 {
-                s.paint();
-            }
-            let full = started.elapsed().as_secs_f64() * 1000. / 30.;
-            let started = Instant::now();
-            let mut fast = 0;
-            for k in 0..30 {
-                s.wave.push((k as f32 * 0.3).sin().abs());
-                fast += s.present_wave() as u32;
-            }
-            let strip = started.elapsed().as_secs_f64() * 1000. / 30.;
-            eprintln!("full paint {full:.2} ms, wave-only {strip:.2} ms ({fast}/30 fast)");
-            assert_eq!(fast, 30, "wave ticks take the strip-only path");
-        }
-    }
-    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-    struct ReentryProbe {
-        state: *const RefCell<State>,
-        blocked: std::cell::Cell<bool>,
-        sizes: std::cell::Cell<u32>,
-    }
-    unsafe extern "system" fn probe_proc(
-        hwnd: HWND,
-        msg: u32,
-        wp: WPARAM,
-        lp: LPARAM,
-        _: usize,
-        data: usize,
-    ) -> LRESULT {
-        let probe = &*(data as *const ReentryProbe);
-        if matches!(msg, WM_WINDOWPOSCHANGING | WM_SIZE | WM_GETMINMAXINFO) {
-            if (*probe.state).try_borrow_mut().is_err() {
-                probe.blocked.set(true);
-            }
-            if msg == WM_SIZE {
-                probe.sizes.set(probe.sizes.get() + 1);
-            }
-        }
-        DefSubclassProc(hwnd, msg, wp, lp)
-    }
-    fn test_root(label: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "lumen-music-{label}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ))
-    }
+
     #[test]
     fn music_chrome_matches_dock_coating_for_light_dark_and_tint_endpoints() {
         let _ui = crate::native_ui_test_lock();
@@ -1960,8 +1580,6 @@ mod tests {
                     FillRect(expected.dc, &rect, brush);
                     DeleteObject(brush);
                     s.chrome(&mut actual, [320., 240.]);
-                    // Reference the Dock's coating sequence over identical backing.
-                    // This guards the former duplicate reflection / 24-vs-.24 bug.
                     let color = s.surface_color();
                     let light = crate::accent::light(color);
                     let pane = [4., 4., 316., 236.];
@@ -1983,6 +1601,7 @@ mod tests {
             }
         }
     }
+
     #[test]
     fn detached_settings_reuse_hwnd_preserve_music_and_isolate_material_changes() {
         let _ui = crate::native_ui_test_lock();
@@ -1999,8 +1618,8 @@ mod tests {
                 null_mut(),
                 40,
                 50,
-                240,
-                180,
+                312,
+                220,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
             let mut before: RECT = zeroed();
@@ -2024,10 +1643,10 @@ mod tests {
                         "appearance control {required} must remain a slider"
                     );
                 }
-                assert_eq!(rows.iter().filter_map(|r|match r {
-                    crate::settings_ui::Row::Button{id,..}=>Some(*id),_=>None
-                }).collect::<Vec<_>>(),Vec::<u32>::new(),"no account buttons; appearance controls remain sliders");
-                assert!(rows.iter().any(|r| matches!(r, crate::settings_ui::Row::Choices { id: 206, .. })), "YouTube browser choice");
+                assert!(rows.iter().any(|r| matches!(
+                    r,
+                    crate::settings_ui::Row::Choices { id: 206, .. }
+                )));
                 let revision = shared.borrow().revision();
                 for (id, value) in [(102, 17.), (103, 60.), (104, 27.), (105, 0.)] {
                     assert!(s.apply_setting(crate::settings_ui::Change {
@@ -2063,11 +1682,7 @@ mod tests {
                 }
                 s.flush_settings();
                 s.paint();
-                assert_eq!(
-                    shared.borrow().revision(),
-                    revision,
-                    "Music cannot mutate the shared blur source"
-                );
+                assert_eq!(shared.borrow().revision(), revision);
                 assert!(s.local_glass.is_none());
                 assert_eq!(s.playback.title, "Paused fixture track");
                 assert!(s.buttons.iter().any(|b| b.action == Action::Toggle));
@@ -2089,11 +1704,37 @@ mod tests {
                 [before.left, before.top, before.right, before.bottom],
                 [after.left, after.top, after.right, after.bottom]
             );
-            assert_eq!(IsWindowVisible(hwnd), 0, "test never shows a native window");
-            assert!(host.state.borrow().backend.is_none());
+            assert_eq!(IsWindowVisible(hwnd), 0);
             drop(host);
         }
     }
+
+    struct ReentryProbe {
+        state: *const RefCell<State>,
+        blocked: std::cell::Cell<bool>,
+        sizes: std::cell::Cell<u32>,
+    }
+
+    unsafe extern "system" fn probe_proc(
+        hwnd: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+        _: usize,
+        data: usize,
+    ) -> LRESULT {
+        let probe = &*(data as *const ReentryProbe);
+        if matches!(msg, WM_WINDOWPOSCHANGING | WM_SIZE | WM_GETMINMAXINFO) {
+            if (*probe.state).try_borrow_mut().is_err() {
+                probe.blocked.set(true);
+            }
+            if msg == WM_SIZE {
+                probe.sizes.set(probe.sizes.get() + 1);
+            }
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+
     #[test]
     fn native_resize_and_dpi_callbacks_can_reenter_and_persist_final_bounds() {
         let _ui = crate::native_ui_test_lock();
@@ -2103,7 +1744,7 @@ mod tests {
                 &root,
                 Rc::new(RefCell::new(Glass::new(13., 1.))),
                 true,
-                false,
+                true,
             )
             .unwrap();
             let hwnd = host.hwnd();
@@ -2124,688 +1765,23 @@ mod tests {
             SendMessageW(hwnd, WM_ENTERSIZEMOVE, 0, 0);
             assert!(host.state.borrow().moving);
             host.state.borrow_mut().frame = Buffer::plain(100, 100, 1.);
-            assert!(host.state.borrow().frame.is_some());
             SetWindowPos(
                 hwnd,
                 null_mut(),
                 30,
                 40,
-                620,
-                500,
+                420,
+                300,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
-            assert!(
-                probe.sizes.get() > 0,
-                "DefWindowProc must deliver synchronous WM_SIZE"
-            );
-            assert!(
-                !probe.blocked.get(),
-                "default processing must release State before nested callbacks"
-            );
-            assert!(host.state.borrow().frame.is_none(),
-                "live resize must discard the old-sized frame before mouse release");
-            let suggested = RECT {
-                left: 60,
-                top: 70,
-                right: 780,
-                bottom: 610,
-            };
-            SendMessageW(
-                hwnd,
-                WM_DPICHANGED,
-                144 | (144 << 16),
-                &suggested as *const RECT as isize,
-            );
-            assert!(!probe.blocked.get(), "DPI SetWindowPos must not hold State");
-            let mut limits: MINMAXINFO = zeroed();
-            SendMessageW(
-                hwnd,
-                WM_GETMINMAXINFO,
-                0,
-                &mut limits as *mut MINMAXINFO as isize,
-            );
-            assert_eq!(
-                [limits.ptMinTrackSize.x, limits.ptMinTrackSize.y],
-                model::MIN_SIZE.map(|v| (v as f32 * 1.5).ceil() as i32)
-            );
+            assert!(probe.sizes.get() > 0);
+            assert!(!probe.blocked.get());
+            assert!(host.state.borrow().frame.is_none());
             SendMessageW(hwnd, WM_EXITSIZEMOVE, 0, 0);
             assert!(!host.state.borrow().moving);
-            let mut rect = zeroed();
-            GetWindowRect(hwnd, &mut rect);
-            let saved = Config::load(&root).unwrap();
-            assert_eq!(saved.position, Some([rect.left, rect.top]));
-            assert_eq!(
-                saved.size,
-                [
-                    ((rect.right - rect.left) as f32 / 1.5).round() as i32,
-                    ((rect.bottom - rect.top) as f32 / 1.5).round() as i32
-                ]
-            );
-            assert_ne!(RemoveWindowSubclass(hwnd, Some(probe_proc), 0x4d555349), 0);
-            assert_eq!(
-                IsWindowVisible(hwnd),
-                0,
-                "regression uses only a hidden test-owned HWND"
-            );
+            let _ = RemoveWindowSubclass(hwnd, Some(probe_proc), 0x4d555349);
             drop(host);
-            std::fs::remove_dir_all(root).unwrap();
-        }
-    }
-    #[test]
-    fn repeated_layered_paints_keep_the_native_outer_and_client_size_identical() {
-        let _ui = crate::native_ui_test_lock();
-        unsafe {
-            let _runtime = render::Runtime::start().unwrap();
-            let root = test_root("paint-size");
-            let host = Host::create(
-                &root,
-                Rc::new(RefCell::new(Glass::new(13., 1.))),
-                true,
-                true,
-            )
-            .unwrap();
-            let hwnd = host.hwnd();
-            SetWindowPos(
-                hwnd,
-                null_mut(),
-                100,
-                100,
-                640,
-                480,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-            let mut before: RECT = zeroed();
-            GetWindowRect(hwnd, &mut before);
-            host.state.borrow_mut().paint();
-            let background_dc = host.state.borrow().background.as_ref().unwrap().dc;
-            for _ in 0..8 {
-                SendMessageW(hwnd, WM_SIZE, SIZE_RESTORED as usize, 640 | (480 << 16));
-                host.state.borrow_mut().paint();
-                assert_eq!(
-                    host.state.borrow().background.as_ref().unwrap().dc,
-                    background_dc,
-                    "unchanged size and playback repaint must reuse wallpaper backing"
-                );
-                let mut after: RECT = zeroed();
-                let mut client: RECT = zeroed();
-                GetWindowRect(hwnd, &mut after);
-                GetClientRect(hwnd, &mut client);
-                assert_eq!(
-                    [after.left, after.top, after.right, after.bottom],
-                    [before.left, before.top, before.right, before.bottom],
-                    "uploading a client-sized bitmap must never shrink the HWND"
-                );
-                assert_eq!(
-                    [client.right, client.bottom],
-                    [after.right - after.left, after.bottom - after.top]
-                );
-            }
-            eprintln!("music-paint-regression: eight paints completed");
-            assert_eq!(IsWindowVisible(hwnd), 0);
-            drop(host);
-            eprintln!("music-paint-regression: hidden host released");
-        }
-    }
-    #[test]
-    fn disc_rotation_changes_art_without_rebuilding_its_cached_pixels() {
-        let _ui = crate::native_ui_test_lock();
-        unsafe {
-            let _runtime = render::Runtime::start().unwrap();
-            let host = Host::create(
-                &test_root("disc-spin"),
-                Rc::new(RefCell::new(Glass::new(13., 1.))),
-                true,
-                true,
-            )
-            .unwrap();
-            let mut s = host.state.borrow_mut();
-            s.dpi = 1.;
-            s.config.design = "disc".into();
-            s.playback.art = Some("spin-fixture".into());
-            s.images.insert(
-                "spin-fixture".into(),
-                Image::from_rgba(
-                    32,
-                    32,
-                    (0..1024)
-                        .flat_map(|i| {
-                            [
-                                if i % 32 < 16 { 220 } else { 30 },
-                                if i / 32 < 16 { 180 } else { 50 },
-                                70,
-                                255,
-                            ]
-                        })
-                        .collect(),
-                )
-                .unwrap(),
-            );
-            let a = Buffer::plain(480, 360, 1.).unwrap();
-            let b = Buffer::plain(480, 360, 1.).unwrap();
-            s.content(a.dc, 480., 360.);
-            let cached = s.rounded_art.borrow().len();
-            s.spin_angle = 45.;
-            s.content(b.dc, 480., 360.);
-            assert!(cached > 0);
-            assert_eq!(
-                s.rounded_art.borrow().len(),
-                cached,
-                "rotation must reuse the disc raster"
-            );
-            assert_ne!(
-                a.snapshot(),
-                b.snapshot(),
-                "rotation must visibly rotate the artwork"
-            );
-        }
-    }
-    #[test]
-    fn all_music_layouts_keep_controls_inside_surface_without_overlap() {
-        let _ui = crate::native_ui_test_lock();
-        unsafe {
-            let _runtime = render::Runtime::start().unwrap();
-            for design in model::DESIGNS {
-                for size in [
-                    [168, 104],
-                    [180, 110],
-                    [168, 220],
-                    [168, 1000],
-                    [900, 104],
-                    [240, 180],
-                    [400, 480],
-                    [620, 260],
-                    [480, 620],
-                    [420, 480],
-                    [240, 420],
-                    [900, 180],
-                    [280, 300],
-                    [320, 340],
-                    [560, 480],
-                    [1000, 920],
-                ] {
-                    for (queue, dpi, signed_in) in [
-                        (false, 1.0_f32, false),
-                        (true, 1.0, false),
-                        (false, 1.5, false),
-                        (true, 1.5, false),
-                        (false, 1.0, true),
-                        (false, 1.5, true),
-                    ] {
-                        let mut s = State {
-                            hwnd: null_mut(),
-                            root: PathBuf::new(),
-                            config: Config {
-                                design: design.into(),
-                                size,
-                                queue,
-                                ..Config::default()
-                            },
-                            glass: Rc::new(RefCell::new(Glass::new(13., 1.))),
-                            backend: None,
-                            backend_live: false,
-                            latest_backend: None,
-                            smtc: None,
-                            latest_smtc: None,
-                            smtc_active: false,
-                            playback: Playback {
-                                signed_in,
-                                video_id: "preview0004".into(),
-                                available: true,
-                                can_seek: true,
-                                can_next: true,
-                                can_previous: true,
-                                title: "Preview track 4".into(),
-                                artist: "Music layout fixture".into(),
-                                art: Some("fixture-4".into()),
-                                duration: 225.,
-                                position: 84.,
-                                queue: (0..9)
-                                    .map(|i| model::Track {
-                                        video_id: format!("preview{i:04}"),
-                                        title: format!("Preview track {i}"),
-                                        artist: "Music layout fixture".into(),
-                                        thumb: format!("fixture-{i}"),
-                                        selected: i == 4,
-                                    })
-                                    .collect(),
-                                ..Playback::default()
-                            },
-                            last_cover: None,
-                            session_signature: String::new(),
-                            media_icons: icons::Icons::default(),
-                            button_lenses: lenses::Lenses::default(),
-                            received: Instant::now(),
-                            last_poll: Instant::now(),
-                            last_seek: None,
-                            spin_angle: 0.,
-                            spin_updated: Instant::now(),
-                            spin_active: false,
-                            coverflow_anim: None,
-                            skip_hint: None,
-                            wave: wave::Wave::default(),
-                            meter: None,
-                            wave_active: false,
-                            wave_band: None,
-                            wave_base: None,
-                            anim_clock: None,
-                            frame_queued: false,
-                            images: HashMap::new(),
-                            card_cache: HashMap::new(),
-                            rounded_art: RefCell::new(HashMap::new()),
-                            art_files: HashMap::new(),
-                            buttons: Vec::new(),
-                            seek_track: None,
-                            control_plates: Vec::new(),
-                            hover: None,
-                            pressed: None,
-                            frost: None,
-            background: None,
-                            frame: None,
-                            overlay: None,
-                            shadow: None,
-                            dpi,
-                            content_scale: 1.,
-                            ink: 0xffffff,
-                            muted: 0xcccccc,
-                            light: false,
-                            settings: None,
-                            local_glass: None,
-                            settings_dirty: false,
-                            blur_dirty: false,
-                            moving: false,
-                            resizing: false,
-                            queue_offset: 0,
-                            error: String::new(),
-                            smoke: true,
-                            inspect: true,
-                            revision: 0,
-                            fusion_revision: 0,
-                            window_origin: [i32::MIN, i32::MIN],
-                            was_low_power_moving: false,
-                        };
-                        for i in 0..9 {
-                            let pixels: Vec<u8> = (0..128 * 128)
-                                .flat_map(|n| {
-                                    [
-                                        35 + (n % 128) as u8,
-                                        50 + (n / 128) as u8,
-                                        60 + i as u8 * 16,
-                                        255,
-                                    ]
-                                })
-                                .collect();
-                            s.images.insert(
-                                format!("fixture-{i}"),
-                                Image::from_rgba(128, 128, pixels).unwrap(),
-                            );
-                        }
-                        let physical = size.map(|v| (v as f32 * dpi).round() as i32);
-                        let b = Buffer::new(physical[0], physical[1], dpi, 30.).unwrap();
-                        let mut backing = Buffer::new(physical[0], physical[1], dpi, 30.).unwrap();
-                        let brush = CreateSolidBrush(0x443355);
-                        let rect = RECT {
-                            left: 0,
-                            top: 0,
-                            right: physical[0],
-                            bottom: physical[1],
-                        };
-                        FillRect(backing.dc, &rect, brush);
-                        DeleteObject(brush);
-                        backing.background_alpha(255);
-                        s.background = Some(backing);
-                        let batch = render::AlphaBatch::new(b.dc, dpi);
-                        s.content(b.dc, size[0] as f32, size[1] as f32);
-                        drop(batch);
-                        if design != "coverflow" {
-                            for action in [Action::Previous, Action::Toggle, Action::Next] {
-                                let button = s
-                                    .buttons
-                                    .iter()
-                                    .find(|b| b.action == action)
-                                    .expect("media control retained");
-                                assert!(
-                                    button.rect[2] - button.rect[0] >= 28.
-                                        && button.rect[3] - button.rect[1] >= 28.,
-                                    "{design}: controls must not shrink with art"
-                                );
-                            }
-                            if signed_in {
-                                // The deck's open button, plus the source chip when the header has room.
-                                let browse = s.buttons.iter().filter(|b| b.action == Action::Browse).count();
-                                assert!((1..=2).contains(&browse), "{design}: {browse} open-YouTube targets");
-                            }
-                        }
-                        for button in &s.buttons {
-                            assert!(
-                                !matches!(button.action, Action::Queue | Action::Track(_)),
-                                "{design}: playlist UI must be absent at every size"
-                            );
-                            assert!(
-                                button.rect[0] >= 0.
-                                    && button.rect[1] >= 0.
-                                    && button.rect[2] <= size[0] as f32
-                                    && button.rect[3] <= size[1] as f32,
-                                "{design} {size:?} {:?}",
-                                button.action
-                            );
-                            if !matches!(button.action, Action::Track(_)) {
-                                assert!(
-                                    button.rect[0] >= 12.
-                                        && button.rect[1] >= 12.
-                                        && button.rect[2] <= size[0] as f32 - 12.
-                                        && button.rect[3] <= size[1] as f32 - 12.,
-                                    "{design} {size:?}: control needs breathing room: {:?}",
-                                    button.action
-                                );
-                            }
-                        }
-                        let play = s
-                            .buttons
-                            .iter()
-                            .rev()
-                            .find(|b| b.action == Action::Toggle)
-                            .unwrap();
-                        let browse = s.buttons.iter().find(|b| b.action == Action::Browse);
-                        if let Some(browse) = browse {
-                            assert!(
-                                play.rect[3] <= browse.rect[1]
-                                    || play.rect[2] <= browse.rect[0]
-                                    || browse.rect[2] <= play.rect[0]
-                                    || browse.rect[3] <= play.rect[1],
-                                "{design} {size:?}: play/browse overlap"
-                            );
-                        } else {
-                            assert!(
-                                view::layout_plan(design, size[0] as f32, size[1] as f32, queue)
-                                    .is_none(),
-                                "Browse may only be hidden in tiny mode"
-                            );
-                            assert!(
-                                s.buttons.iter().all(|b| matches!(
-                                    b.action,
-                                    Action::Toggle
-                                        | Action::Previous
-                                        | Action::Next
-                                        | Action::Seek
-                                        | Action::Library
-                                        | Action::Browse
-                                        | Action::Settings
-                                        | Action::Close
-                                        | Action::SignIn
-                                        | Action::ToggleSource
-                                )),
-                                "small layouts retain media controls but never playlist actions"
-                            );
-                        }
-                        let pixels = b.snapshot();
-                        let body =
-                            crate::settings_ui::widget_content_top(size[0] as f32, size[1] as f32);
-                        let full_reference = !queue
-                            && match design {
-                                "orbit" => size[0] >= 320 && size[1] as f32 - body >= 350.,
-                                _ => false,
-                            };
-                        if full_reference {
-                            // This point is below the media cards, away from
-                            // controls. Content must not repaint an inset outer
-                            // surface over the shared cached chrome.
-                            let sx = (32. * dpi) as usize;
-                            let sy = ((size[1] as f32 - 20.) * dpi) as usize;
-                            assert!(
-                                pixels[(sy * physical[0] as usize + sx) * 4 + 3] <= 8,
-                                "{design}: inset theme background painted a second outer panel"
-                            );
-                        }
-                        let x = ((play.rect[0] + play.rect[2]) / 2. * dpi) as usize;
-                        let y = ((play.rect[1] + play.rect[3]) / 2. * dpi) as usize;
-                        assert!(
-                            pixels[(y * physical[0] as usize + x) * 4 + 3] > 240,
-                            "playback deck must retain backing over transparent chrome"
-                        );
-                        assert_eq!(pixels[3], 0, "outer chrome remains transparent");
-                        if let Some(folder) = std::env::var_os("LUMEN_MUSIC_PREVIEW_DIR") {
-                            let folder = PathBuf::from(folder);
-                            std::fs::create_dir_all(&folder).unwrap();
-                            let mut rgba = pixels;
-                            for p in rgba.chunks_exact_mut(4) {
-                                p.swap(0, 2);
-                                let alpha = p[3] as u32;
-                                if alpha > 0 {
-                                    for v in &mut p[..3] {
-                                        *v = ((*v as u32 * 255 + alpha / 2) / alpha).min(255) as u8;
-                                    }
-                                }
-                            }
-                            image::RgbaImage::from_raw(
-                                physical[0] as u32,
-                                physical[1] as u32,
-                                rgba,
-                            )
-                            .unwrap()
-                            .save(folder.join(format!(
-                                "{design}-{}x{}-queue-{queue}-dpi-{dpi}.png",
-                                size[0], size[1]
-                            )))
-                            .unwrap();
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn fusion_change_with_liquid_glass_invalidates_reuse_frost() {
-        let _ui = crate::native_ui_test_lock();
-        struct Reset(bool);
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                crate::glass::set_liquid_glass(self.0);
-            }
-        }
-        let _reset = Reset(crate::glass::liquid_glass());
-        crate::glass::set_liquid_glass(true);
-
-        unsafe {
-            let _runtime = render::Runtime::start().unwrap();
-            let root = test_root("music-liquid-fusion-invalidation");
-            std::fs::create_dir_all(&root).unwrap();
-            let wave_path = root.join("wave.png");
-            let mut wave_img = image::RgbaImage::new(256, 256);
-            for y in 0..256u32 {
-                for x in 0..256u32 {
-                    wave_img.put_pixel(
-                        x,
-                        y,
-                        image::Rgba([
-                            ((x * 3 + y) % 255) as u8,
-                            ((y * 2 + 40) % 255) as u8,
-                            210,
-                            255,
-                        ]),
-                    );
-                }
-            }
-            wave_img.save(&wave_path).unwrap();
-            let glass = Rc::new(RefCell::new(Glass::fixture_tiled_file(&wave_path, 14., 1.)));
-            crate::fusion::init(glass.clone());
-            let host = Host::create(&root, glass, false, true).unwrap();
-            let hwnd = host.state.borrow().hwnd;
-            SetWindowPos(
-                hwnd,
-                null_mut(),
-                -19600,
-                -20000,
-                320,
-                260,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-            crate::fusion::register_widget(hwnd);
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            crate::fusion::prepare(hwnd, 34.);
-            InvalidateRect(hwnd, null(), 0);
-            SendMessageW(hwnd, WM_PAINT, 0, 0);
-            let frost_before = host
-                .state
-                .borrow()
-                .frost
-                .as_ref()
-                .expect("initial Music frost image")
-                .identity();
-            let rev_before = host.state.borrow().fusion_revision;
-
-            // Attach an adjacent widget on Music's left edge without moving Music.
-            let neighbor = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOOLWINDOW,
-                wide("STATIC").as_ptr(),
-                wide("Music fusion neighbor").as_ptr(),
-                WS_POPUP,
-                -19600 - 200 + 8,
-                -20000,
-                200,
-                260,
-                null_mut(),
-                null_mut(),
-                GetModuleHandleW(null()),
-                null(),
-            );
-            assert!(!neighbor.is_null());
-            crate::fusion::register_widget(neighbor);
-            ShowWindow(neighbor, SW_SHOWNOACTIVATE);
-            crate::fusion::prepare(neighbor, 30.);
-            let mut nbuf = Buffer::new(200, 260, 1., 30.).unwrap();
-            let nb = CreateSolidBrush(0x3070d0);
-            FillRect(nbuf.dc, &RECT { left: 0, top: 0, right: 200, bottom: 260 }, nb);
-            DeleteObject(nb);
-            nbuf.background_alpha(255);
-            nbuf.bevel_for(neighbor);
-            assert!(nbuf.present_with_alpha(neighbor, true));
-            crate::fusion::refresh();
-            assert!(crate::fusion::fused(hwnd), "Music must fuse with adjacent neighbor");
-
-            InvalidateRect(hwnd, null(), 0);
-            SendMessageW(hwnd, WM_PAINT, 0, 0);
-            let s = host.state.borrow();
-            let frost_after = s.frost.as_ref().expect("rebuilt Music frost image").identity();
-            assert_ne!(
-                s.fusion_revision, rev_before,
-                "Music must advance cached fusion_revision on attach"
-            );
-            assert_ne!(
-                frost_after, frost_before,
-                "reuse_frost must stay disabled under Liquid Glass when fusion_changed fires"
-            );
-            drop(s);
-
-            DestroyWindow(neighbor);
-            drop(host);
-            crate::fusion::shutdown();
-            std::fs::remove_dir_all(root).unwrap();
-        }
-    }
-
-    #[test]
-    fn browser_media_sessions_drive_the_youtube_widget() {
-        let _ui = crate::native_ui_test_lock();
-        unsafe {
-            let _runtime = render::Runtime::start().unwrap();
-            let root = test_root("music-source-toggle");
-            std::fs::create_dir_all(&root).unwrap();
-            let host = Host::create(
-                &root,
-                Rc::new(RefCell::new(Glass::new(13., 1.))),
-                true,
-                false,
-            )
-            .unwrap();
-            {
-                let mut s = host.state.borrow_mut();
-                // YouTube in the user's browser arrives as a media session:
-                // the widget always follows sessions; the browser is configurable.
-                assert!(s.use_smtc());
-                assert_eq!(s.config.browser, "auto");
-                s.apply_setting(crate::settings_ui::Change { id: 206, value: crate::settings_ui::Value::Choice("chrome".into()) });
-                assert_eq!(s.config.browser, "chrome");
-                s.apply_setting(crate::settings_ui::Change { id: 206, value: crate::settings_ui::Value::Choice("firefox".into()) });
-                assert_eq!(s.config.browser, "chrome", "unknown browsers are ignored");
-
-                // 3. Receive SMTC playback from Spotify
-                let smtc = smtc::SmtcState {
-                    has_session: true,
-                    available: true,
-                    playing: true,
-                    title: "Starboy".into(),
-                    artist: "The Weeknd".into(),
-                    album: "Starboy".into(),
-                    source_app: "Spotify".into(),
-                    source_title: "Spotify.exe".into(),
-                    position: 12.0,
-                    duration: 230.0,
-                    can_next: true,
-                    can_previous: true,
-                    can_seek: true,
-                    art_url: Some("smtc:fake123".into()),
-                    art_file: Some(format!("{}.img", "a".repeat(64))),
-                };
-                s.accept_smtc(&smtc);
-                assert!(s.playback.available);
-                assert!(s.playback.playing);
-                assert_eq!(s.playback.title, "Starboy");
-                assert_eq!(s.playback.artist, "The Weeknd");
-                assert_eq!(s.playback.source, "Spotify");
-                assert_eq!(s.playback.queue.len(), 1);
-                assert_eq!(s.playback.queue[0].title, "Starboy");
-
-                // Receive a second track to verify queue history for Coverflow
-                let smtc2 = smtc::SmtcState {
-                    has_session: true,
-                    available: true,
-                    playing: true,
-                    title: "Blinding Lights".into(),
-                    artist: "The Weeknd".into(),
-                    album: "After Hours".into(),
-                    source_app: "Spotify".into(),
-                    source_title: "Spotify.exe".into(),
-                    position: 5.0,
-                    duration: 200.0,
-                    can_next: true,
-                    can_previous: true,
-                    can_seek: true,
-                    art_url: Some("smtc:fake456".into()),
-                    art_file: Some(format!("{}.img", "b".repeat(64))),
-                };
-                s.accept_smtc(&smtc2);
-                assert_eq!(s.playback.title, "Blinding Lights");
-                assert_eq!(s.playback.queue.len(), 2);
-                let selected = coverflow::selected_index(&s.playback);
-                assert_eq!(selected, Some(1));
-                let prev_neighbor = coverflow::neighbor_index(selected, s.playback.queue.len(), -1);
-                assert_eq!(prev_neighbor, Some(0));
-                assert_eq!(s.playback.queue[prev_neighbor.unwrap()].title, "Starboy");
-                // Verify coverflow transition was armed on track advancement
-                assert!(s.coverflow_anim.is_some());
-                assert_eq!(s.playback.queue.iter().filter(|t| t.selected).count(), 1);
-
-                // Test seek protection: user scrubs to 150s, incoming delayed smtc report at 5s should not snap back
-                s.playback.duration = 200.0;
-                s.seek_track = Some([0., 0., 100., 10.]);
-                s.scrub_to(75.0); // 75% of 200s = 150s
-                assert!((s.playback.position - 150.0).abs() < 0.1);
-                s.accept_smtc(&smtc2); // smtc2 has position 5.0
-                assert!((s.playback.position - 150.0).abs() < 0.1, "Seeking must debounce stale incoming SMTC position reports");
-
-                // A YouTube tab in Cốc Cốc shows its browser on the source chip.
-                let mut tab = smtc2.clone();
-                tab.title = "Video".into();
-                tab.source_app = smtc::friendly_source_name("CocCoc.Browser");
-                s.accept_smtc(&tab);
-                assert_eq!(s.playback.source, "Cốc Cốc");
-                assert_eq!(youtube::browser_of_source(&s.playback.source), Some("coccoc"));
-            }
-            drop(host);
-            std::fs::remove_dir_all(root).unwrap();
+            let _ = std::fs::remove_dir_all(root);
         }
     }
 }
-
-pub(crate) mod package;

@@ -67,6 +67,8 @@ const EXPANDED_H: f32 = 186.0;
 const TIMER_POLL: usize = 1;
 const TIMER_ANIM: usize = 2;
 const TIMER_EQ: usize = 3;
+const TIMER_HOVER_EXPAND: usize = 4;
+const TIMER_HOVER_COLLAPSE: usize = 5;
 const MOTION_FRAME: u32 = WM_APP + 245;
 pub const ACTION_MSG: u32 = WM_APP + 253;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
@@ -785,8 +787,8 @@ impl State {
         let Some(mut frame) = self
             .frame
             .take()
-            .filter(|b| b.matches_geometry(r.right, r.bottom, self.dpi, 0.0))
-            .or_else(|| Buffer::new(r.right, r.bottom, self.dpi, 0.0))
+            .filter(|b| b.width == r.right && b.height == r.bottom && b.dpi == self.dpi)
+            .or_else(|| Buffer::plain(r.right, r.bottom, self.dpi))
         else {
             return;
         };
@@ -816,7 +818,7 @@ impl State {
         }
 
         drop(c);
-        frame.present_with_alpha(self.hwnd, true);
+        frame.upload(self.hwnd);
         self.frame = Some(frame);
     }
 
@@ -1804,15 +1806,36 @@ unsafe extern "system" fn wnd_proc(
             }
             0
         }
+        WM_TIMER if wparam == TIMER_HOVER_EXPAND => {
+            KillTimer(hwnd, TIMER_HOVER_EXPAND);
+            if let Ok(mut s) = cell.try_borrow_mut() {
+                if s.hover_pill && !s.expanded {
+                    s.set_expanded(true);
+                }
+            }
+            0
+        }
+        WM_TIMER if wparam == TIMER_HOVER_COLLAPSE => {
+            KillTimer(hwnd, TIMER_HOVER_COLLAPSE);
+            if let Ok(mut s) = cell.try_borrow_mut() {
+                if !s.hover_pill && s.expanded {
+                    s.set_expanded(false);
+                }
+            }
+            0
+        }
         WM_MOUSEMOVE => {
             let px = (lparam & 0xffff) as i16 as i32;
             let py = ((lparam >> 16) & 0xffff) as i16 as i32;
             if let Ok(mut s) = cell.try_borrow_mut() {
+                KillTimer(hwnd, TIMER_HOVER_COLLAPSE);
                 if !s.hover_pill {
                     s.hover_pill = true;
                     if !s.expanded {
                         s.peek_spring.set_target(1.0);
                         s.arm_anim();
+                        // NotchNook-style ~80ms hover dwell auto-expands Dynamic Island smoothly!
+                        SetTimer(hwnd, TIMER_HOVER_EXPAND, 80, None);
                     }
                 }
                 let next = s.hit_test(px, py).map(|(h, _)| h);
@@ -1829,6 +1852,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         m if m == WM_MOUSELEAVE_MSG => {
+            KillTimer(hwnd, TIMER_HOVER_EXPAND);
             if let Ok(mut s) = cell.try_borrow_mut() {
                 s.hover_pill = false;
                 s.hover = None;
@@ -1836,6 +1860,8 @@ unsafe extern "system" fn wnd_proc(
                     s.peek_spring.set_target(0.0);
                     s.arm_anim();
                 } else {
+                    // ~180ms grace before collapsing back into the top notch.
+                    SetTimer(hwnd, TIMER_HOVER_COLLAPSE, 180, None);
                     InvalidateRect(hwnd, null(), 0);
                 }
             }

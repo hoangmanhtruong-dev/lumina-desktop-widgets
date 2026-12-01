@@ -189,6 +189,8 @@ struct App {
     general: Option<crate::general::Host>,
     desktop_mode: Option<crate::desktop_mode::DesktopModeHost>,
     transient_launchpad: bool,
+    launchpad_pinned: bool,
+    pending_mac_card_replace: Option<String>,
     layout_undo: Option<LayoutSnapshot>,
     monitor_layouts: Option<crate::monitor_layouts::Watcher>,
     started: std::time::Instant,
@@ -663,7 +665,7 @@ impl App {
             crate::general::Action::Show(id.into())
         };
         let _ = self.manage(act);
-        if !open {
+        if !open && popover_top_right {
             if let Some(h) = self.packages.host(id) {
                 let wh = h.hwnd();
                 let (mon, dpi) = crate::desktop_mode::taskbar::primary_monitor_rect();
@@ -680,23 +682,10 @@ impl App {
                     } else {
                         0.0
                     };
-                    if popover_top_right {
-                        // Anchor neatly right under the top-right Menu Bar like a macOS popover!
-                        let x = mon.right - w - (12.0 * dpi).round() as i32;
-                        let y = mon.top + ((menu_h + 8.0) * dpi).round() as i32;
-                        SetWindowPos(wh, HWND_TOPMOST, x, y, w, hh, SWP_NOSIZE);
-                        SetForegroundWindow(wh);
-                    } else {
-                        // Place co-existing desktop widget cleanly below the 2x2 cluster if it would overlap!
-                        let cluster_left = mon.right - (364.0 * dpi).round() as i32;
-                        let cluster_bottom = mon.top + (396.0 * dpi).round() as i32;
-                        if rc.right > cluster_left && rc.top < cluster_bottom {
-                            let x = (mon.right - w - (24.0 * dpi).round() as i32).max(mon.left + 16);
-                            let y = (cluster_bottom + (12.0 * dpi).round() as i32)
-                                .min((mon.bottom - hh - (84.0 * dpi).round() as i32).max(mon.top + 40));
-                            SetWindowPos(wh, null_mut(), x, y, w, hh, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-                        }
-                    }
+                    let x = mon.right - w - (12.0 * dpi).round() as i32;
+                    let y = mon.top + ((menu_h + 8.0) * dpi).round() as i32;
+                    SetWindowPos(wh, HWND_TOPMOST, x, y, w, hh, SWP_NOSIZE);
+                    SetForegroundWindow(wh);
                 }
             }
         }
@@ -707,7 +696,7 @@ impl App {
         match action {
             OpenSettings => self.show_general(),
             OpenSearch => {
-                self.transient_launchpad = true;
+                self.transient_launchpad = !self.launchpad_pinned;
                 let (mon, _) = crate::desktop_mode::taskbar::primary_monitor_rect();
                 let mut rc: RECT = zeroed();
                 if GetWindowRect(self.hwnd, &mut rc) != 0 {
@@ -715,9 +704,13 @@ impl App {
                     let h = (rc.bottom - rc.top).max(320);
                     let cx = mon.left + ((mon.right - mon.left) - w) / 2;
                     let cy = mon.top + ((mon.bottom - mon.top) - h) / 2;
-                    SetWindowPos(self.hwnd, HWND_TOPMOST, cx, cy, w, h, SWP_NOSIZE);
+                    let z = if self.launchpad_pinned { HWND_BOTTOM } else { HWND_TOPMOST };
+                    SetWindowPos(self.hwnd, z, cx, cy, w, h, SWP_NOSIZE);
                 }
                 let _ = self.manage(crate::general::Action::Show("launcher".into()));
+                if self.launchpad_pinned {
+                    apply_window_mode(self.hwnd, false, self.inspect);
+                }
                 SetForegroundWindow(self.hwnd);
                 if !self.edit.is_null() {
                     SetFocus(self.edit);
@@ -728,7 +721,12 @@ impl App {
             ToggleBattery => self.toggle_desktop_widget("battery", false),
             ToggleNotificationCenter => {
                 if let Some(dm) = &mut self.desktop_mode {
-                    dm.toggle_notification_center();
+                    dm.toggle_notification_center_at(false);
+                }
+            }
+            OpenNotificationCenterLeft => {
+                if let Some(dm) = &mut self.desktop_mode {
+                    dm.toggle_notification_center_at(true);
                 }
             }
             ToggleLuminaWidget(id) => self.toggle_desktop_widget(&id, false),
@@ -879,6 +877,8 @@ impl App {
                         crate::license::open_store_purchase();
                         return Err(crate::license::requires_pro(id));
                     }
+                    let was_visible = self.packages.host(id).is_some_and(|h| h.visible());
+                    let had_saved_pos = crate::layouts::has_saved_position(&self.root, id);
                     self.packages
                         .ensure(id, self.glass.clone(), self.inspect, self.smoke)?;
                     if let Some(h) = self.packages.host_mut(id) {
@@ -886,6 +886,71 @@ impl App {
                             h.settings();
                         } else {
                             h.show();
+                        }
+                    }
+                    if !settings && !had_saved_pos && !self.smoke {
+                        let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTOPRIMARY);
+                        let mut info: MONITORINFO = zeroed();
+                        info.cbSize = size_of::<MONITORINFO>() as u32;
+                        if GetMonitorInfoW(monitor, &mut info) != 0 {
+                            let dpi = (GetDpiForWindow(self.hwnd) as f32 / 96.0).max(1.0);
+                            let menu_h = if self
+                                .desktop_mode
+                                .as_ref()
+                                .is_some_and(|dm| dm.is_active() && dm.config.menu_bar)
+                            {
+                                crate::desktop_mode::menubar::BAR_HEIGHT_DIP
+                            } else {
+                                0.0
+                            };
+                            let work = [
+                                info.rcWork.left,
+                                info.rcWork.top,
+                                info.rcWork.right,
+                                info.rcWork.bottom,
+                            ];
+                            let bounds = crate::layouts::default_bento_bounds(id, work, dpi, menu_h);
+                            let _ = self.move_layout_widget(id, bounds);
+                        }
+                    }
+                    if !settings && !was_visible && !self.smoke {
+                        let matching_mac_card_active = self.desktop_mode.as_ref().is_some_and(|dm| {
+                            dm.is_active()
+                                && dm.config.widgets_enabled
+                                && match id.as_str() {
+                                    "calendar" => dm.config.widget_calendar,
+                                    "clock" => dm.config.widget_clock,
+                                    "battery" => dm.config.widget_battery,
+                                    "sysmon" => dm.config.widget_system,
+                                    _ => false,
+                                }
+                        });
+                        if matching_mac_card_active {
+                            use crate::desktop_mode::popup::{open_glass_menu, PopupItem};
+                            use crate::locale::tr;
+                            self.pending_mac_card_replace = Some(id.clone());
+                            let mut pt: POINT = zeroed();
+                            GetCursorPos(&mut pt);
+                            let light = self
+                                .desktop_mode
+                                .as_ref()
+                                .is_some_and(|dm| dm.config.theme.is_light());
+                            let items = vec![
+                                PopupItem::disabled(tr(
+                                    "Matching Mac Desktop card is active",
+                                    "Thẻ nhỏ cùng loại đang hiện trên Desktop",
+                                )),
+                                PopupItem::sep(),
+                                PopupItem::item(
+                                    1,
+                                    tr(
+                                        "Replace compact Desktop card",
+                                        "Thay thế thẻ nhỏ trên Desktop",
+                                    ),
+                                ),
+                                PopupItem::item(2, tr("Keep both", "Giữ cả hai")),
+                            ];
+                            open_glass_menu(self.hwnd, 77, pt.x, pt.y - 8, light, items);
                         }
                     }
                 }
@@ -1209,6 +1274,9 @@ impl App {
             {
                 items.push(Some(id.clone()));
             }
+        }
+        if self.desktop_mode.as_ref().is_some_and(|dm| dm.is_active()) {
+            items.push(Some("__pin_launchpad__".into()));
         }
         items.push(None);
         items
@@ -1568,6 +1636,28 @@ impl App {
             return;
         }
         if let Some(Some(id)) = items.get(button) {
+            if id == "__pin_launchpad__" {
+                self.launchpad_pinned = !self.launchpad_pinned;
+                self.transient_launchpad = !self.launchpad_pinned;
+                if self.launchpad_pinned {
+                    apply_window_mode(hwnd, false, self.inspect);
+                    self.status = crate::locale::tr(
+                        "Apps & Search pinned to Desktop",
+                        "Đã ghim Apps & Search lên Desktop",
+                    )
+                    .into();
+                } else {
+                    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                    self.status = crate::locale::tr(
+                        "Apps & Search unpinned (auto-close)",
+                        "Đã bỏ ghim Apps & Search (tự đóng)",
+                    )
+                    .into();
+                }
+                self.list_base = None;
+                InvalidateRect(hwnd, null(), 0);
+                return;
+            }
             if !crate::license::is_widget_allowed(id) {
                 crate::license::open_store_purchase();
                 self.status = crate::license::requires_pro(id);
@@ -2187,6 +2277,25 @@ impl App {
                     .toolbar_press
                     .get(&i)
                     .map_or(1., |t| t.sample(now));
+                if item.as_deref() == Some("__pin_launchpad__") {
+                    let c = Canvas::new(dc, self.dpi);
+                    if self.launchpad_pinned {
+                        c.round(
+                            [x - 14., 22. + toolbar_dy, x + 14., 50. + toolbar_dy],
+                            14.,
+                            0x7c9cff,
+                            215,
+                            false,
+                            false,
+                        );
+                    }
+                    let pin_col = if self.launchpad_pinned { 0xffffff } else { color };
+                    let cy = 36. + toolbar_dy;
+                    c.round([x - 4.5, cy - 6.0, x + 4.5, cy - 1.5], 2.0, pin_col, 240, false, false);
+                    c.round([x - 6.5, cy - 1.5, x + 6.5, cy + 1.5], 1.5, pin_col, 240, false, false);
+                    c.line(&[(x, cy + 1.5), (x, cy + 7.5)], pin_col, 240, 1.8);
+                    continue;
+                }
                 let symbol = if i == 0 {
                     1
                 } else if i + 1 == toolbar_items.len() {
@@ -2869,11 +2978,29 @@ unsafe extern "system" fn wndproc(
             0
         }
         WM_ACTIVATE => {
-            if (wparam & 0xffff) == WA_INACTIVE as usize && app.transient_launchpad {
+            if (wparam & 0xffff) == WA_INACTIVE as usize && app.transient_launchpad && !app.launchpad_pinned {
                 app.transient_launchpad = false;
                 ShowWindow(hwnd, SW_HIDE);
             }
             DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+        message if message == crate::desktop_mode::popup::POPUP_RESULT_MSG => {
+            if let Some(id) = app.pending_mac_card_replace.take() {
+                if wparam as u32 == 1 {
+                    if let Some(dm) = &mut app.desktop_mode {
+                        let mut cfg = dm.config.clone();
+                        match id.as_str() {
+                            "calendar" => cfg.widget_calendar = false,
+                            "clock" => cfg.widget_clock = false,
+                            "battery" => cfg.widget_battery = false,
+                            "sysmon" => cfg.widget_system = false,
+                            _ => {}
+                        }
+                        let _ = app.apply_desktop_mode_config(cfg);
+                    }
+                }
+            }
+            0
         }
         message if message == WM_APP + 32 => {
             use crate::general::Action;
@@ -3905,6 +4032,8 @@ pub fn run() -> Result<(), String> {
             general: None,
             desktop_mode: None,
             transient_launchpad: false,
+            launchpad_pinned: false,
+            pending_mac_card_replace: None,
             layout_undo: None,
             monitor_layouts: None,
             root,

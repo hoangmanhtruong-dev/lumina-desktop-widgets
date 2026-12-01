@@ -97,6 +97,7 @@ struct State {
     hits: Vec<HitBox>,
     custom_logo: Option<Image>,
     custom_logo_path: Option<String>,
+    pull_start: Option<(i32, i32)>,
     pending_actions: Vec<DesktopAction>,
 }
 
@@ -150,6 +151,7 @@ impl MenuBar {
                 .as_deref()
                 .and_then(|p| Image::load(Path::new(p))),
             custom_logo_path: config.custom_logo_path.clone(),
+            pull_start: None,
             pending_actions: Vec::new(),
         }));
 
@@ -388,8 +390,8 @@ impl State {
         let Some(mut frame) = self
             .frame
             .take()
-            .filter(|b| b.matches_geometry(r.right, r.bottom, self.dpi, 0.0))
-            .or_else(|| Buffer::new(r.right, r.bottom, self.dpi, 0.0))
+            .filter(|b| b.width == r.right && b.height == r.bottom && b.dpi == self.dpi)
+            .or_else(|| Buffer::plain(r.right, r.bottom, self.dpi))
         else {
             return;
         };
@@ -614,7 +616,7 @@ impl State {
         }
 
         drop(c);
-        frame.present(self.hwnd);
+        frame.upload(self.hwnd);
         self.frame = Some(frame);
     }
 
@@ -970,6 +972,21 @@ unsafe extern "system" fn wnd_proc(
             let px = (lparam & 0xffff) as i16 as i32;
             let py = ((lparam >> 16) & 0xffff) as i16 as i32;
             if let Ok(mut s) = cell.try_borrow_mut() {
+                // 2-Half Top-Edge Pull-Down Gesture: drag down >= 14 DIP on empty Menu Bar
+                if let Some((sx, sy)) = s.pull_start {
+                    if (py - sy) >= (14.0 * s.dpi).round() as i32 {
+                        s.pull_start = None;
+                        windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                        let mut r: RECT = zeroed();
+                        GetClientRect(hwnd, &mut r);
+                        if sx < r.right / 2 {
+                            s.push_action(DesktopAction::OpenNotificationCenterLeft);
+                        } else {
+                            s.push_action(DesktopAction::ToggleControlCenter);
+                        }
+                        return 0;
+                    }
+                }
                 let next = s.hit_test(px, py).map(|(item, _)| item);
                 if next != s.hover {
                     s.hover = next;
@@ -993,13 +1010,24 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_LBUTTONDOWN => {
-            // Instant 0ms macOS-style menu open on mouse-down!
+            // Instant 0ms macOS-style menu open on mouse-down, or start pull-down gesture on empty bar!
             let px = (lparam & 0xffff) as i16 as i32;
             let py = ((lparam >> 16) & 0xffff) as i16 as i32;
             let hit = cell.try_borrow().ok().and_then(|s| s.hit_test(px, py));
             if let Some((item, rect)) = hit {
                 if let Ok(mut s) = cell.try_borrow_mut() {
                     s.handle_click(item, rect);
+                }
+            } else if let Ok(mut s) = cell.try_borrow_mut() {
+                s.pull_start = Some((px, py));
+                windows_sys::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
+            }
+            0
+        }
+        WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            if let Ok(mut s) = cell.try_borrow_mut() {
+                if s.pull_start.take().is_some() {
+                    windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
                 }
             }
             0

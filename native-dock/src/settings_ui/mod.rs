@@ -32,6 +32,7 @@ pub use model::{Change, Choice, Page, PageIcon, Row, Value};
 /// Top-left of a `w`×`h` window placed next to `owner` within `work`: to its
 /// right, else to its left, else against the work-area edge with more room
 /// (overlapping the owner as little as possible). Top edges are aligned.
+#[allow(dead_code)]
 fn beside(owner: RECT, w: i32, h: i32, work: RECT, gap: i32) -> (i32, i32) {
     let y = owner.top.clamp(work.top, (work.bottom - h).max(work.top));
     let right = owner.right + gap;
@@ -137,6 +138,7 @@ struct State {
     /// the active page's rows.
     pages: Vec<Page>,
     active_page: usize,
+    placed_once: bool,
 }
 pub struct Host {
     state: Box<RefCell<State>>,
@@ -182,11 +184,11 @@ impl Host {
         let h = (metrics::DEFAULT_HEIGHT * dpi)
             .min((info.rcWork.bottom - info.rcWork.top) as f32)
             .max(metrics::MIN_HEIGHT * dpi) as i32;
-        let x = (r.left + (r.right - r.left - w) / 2).clamp(
+        let x = (info.rcWork.left + ((info.rcWork.right - info.rcWork.left) - w) / 2).clamp(
             info.rcWork.left,
             (info.rcWork.right - w).max(info.rcWork.left),
         );
-        let y = (r.top - 80).clamp(
+        let y = (info.rcWork.top + ((info.rcWork.bottom - info.rcWork.top) - h) / 2).clamp(
             info.rcWork.top,
             (info.rcWork.bottom - h).max(info.rcWork.top),
         );
@@ -228,6 +230,7 @@ impl Host {
             overlays: vec![],
             pages: vec![],
             active_page: 0,
+            placed_once: false,
         }));
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW,
@@ -259,8 +262,10 @@ impl Host {
     }
     pub unsafe fn show(&mut self) {
         let hwnd = self.hwnd();
-        if IsWindowVisible(hwnd) == 0 {
-            self.place_beside_owner();
+        let should_center = !self.state.borrow().placed_once;
+        if should_center {
+            self.place_centered_on_monitor();
+            self.state.borrow_mut().placed_once = true;
         }
         {
             let mut s = self.state.borrow_mut();
@@ -281,29 +286,27 @@ impl Host {
         SetForegroundWindow(hwnd);
         self.state.borrow_mut().paint();
     }
-    /// Moves the window next to its owner so the widget being configured stays
-    /// in view while settings change (live preview).
-    unsafe fn place_beside_owner(&self) {
-        let (hwnd, owner, dpi) = {
+    /// Centers the settings window cleanly on the active monitor's work area on first open,
+    /// while preserving any subsequent move/resize chosen by the user.
+    unsafe fn place_centered_on_monitor(&self) {
+        let (hwnd, owner) = {
             let s = self.state.borrow();
-            (s.hwnd, s.owner, s.dpi)
+            (s.hwnd, s.owner)
         };
-        if owner.is_null() || IsWindowVisible(owner) == 0 {
-            return;
-        }
+        let mon_target = if owner.is_null() { hwnd } else { owner };
         let mut info: MONITORINFO = zeroed();
         info.cbSize = size_of::<MONITORINFO>() as u32;
-        GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &mut info);
-        let (mut owner_rect, mut own): (RECT, RECT) = (zeroed(), zeroed());
-        GetWindowRect(owner, &mut owner_rect);
+        if GetMonitorInfoW(MonitorFromWindow(mon_target, MONITOR_DEFAULTTONEAREST), &mut info) == 0 {
+            return;
+        }
+        let mut own: RECT = zeroed();
         GetWindowRect(hwnd, &mut own);
-        let (x, y) = beside(
-            owner_rect,
-            own.right - own.left,
-            own.bottom - own.top,
-            info.rcWork,
-            (12. * dpi) as i32,
-        );
+        let w = (own.right - own.left).max(200);
+        let h = (own.bottom - own.top).max(200);
+        let x = (info.rcWork.left + ((info.rcWork.right - info.rcWork.left) - w) / 2)
+            .clamp(info.rcWork.left, (info.rcWork.right - w).max(info.rcWork.left));
+        let y = (info.rcWork.top + ((info.rcWork.bottom - info.rcWork.top) - h) / 2)
+            .clamp(info.rcWork.top, (info.rcWork.bottom - h).max(info.rcWork.top));
         SetWindowPos(hwnd, null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
     pub unsafe fn hide(&mut self) {

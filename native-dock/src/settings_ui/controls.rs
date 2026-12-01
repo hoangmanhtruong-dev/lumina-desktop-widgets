@@ -1,6 +1,7 @@
-//! Drawing of every row kind into the scrolling content cache. Each function
-//! paints one control and records its hit regions; geometry comes from
-//! `layout`, colours and sizes from `theme`.
+//! Modern macOS Sequoia Liquid Glass controls for Settings UI.
+//! Consecutive setting rows sit inside unified Inset Grouped Glass Containers
+//! with 1px inset hairline dividers, plump iOS/macOS pill switches, sleek sliders,
+//! and elevated template gallery cards with checkmark + PRO badges.
 use super::{
     header::with_header_icon,
     layout::{self, ChoiceStyle},
@@ -10,13 +11,12 @@ use super::{
 use crate::{locale::tr, render::Canvas};
 use windows_sys::Win32::Graphics::Gdi::HDC;
 
-/// Horizontal slop added around a slider rail for its hit region.
 pub(super) const SLIDER_HIT_PAD: f32 = 10.;
 
-/// Content-cache coordinates: the cache starts at the bottom of the title bar.
 pub(super) fn shift(r: [f32; 4]) -> [f32; 4] {
     [r[0], r[1] - metrics::HEADER, r[2], r[3] - metrics::HEADER]
 }
+
 fn inflate(r: [f32; 4], d: f32) -> [f32; 4] {
     [r[0] - d, r[1] - d, r[2] + d, r[3] + d]
 }
@@ -28,8 +28,6 @@ pub(super) enum Interaction {
     Pressed,
 }
 
-/// A toggle whose knob is animating: left out of the cache and drawn on top
-/// of the frame every tick instead (rect in content-cache coordinates).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SwitchOverlay {
     pub id: u32,
@@ -39,52 +37,48 @@ pub(super) struct SwitchOverlay {
 
 pub(super) struct Painter<'a> {
     pub c: &'a Canvas,
-    /// Device context of the content cache, for nested canvases (previews).
     pub dc: HDC,
     pub dpi: f32,
-    /// Scrolling content column.
     pub area: layout::Area,
     pub pal: Palette,
     pub pressed: Option<Target>,
     pub hover: Option<Target>,
-    /// Toggle ids currently animating (drawn as overlays).
     pub animating: &'a [u32],
     pub hits: Vec<Hit>,
     pub overlays: Vec<SwitchOverlay>,
 }
 
-/// Switch track + knob. `on` is the animation progress (0 = off, 1 = on).
+/// Plump macOS/iOS pill switch with smooth sliding white circular knob.
 pub(super) fn draw_switch(c: &Canvas, r: [f32; 4], on: f32, hover: bool, pal: Palette) {
     let on = on.clamp(0., 1.);
     let off = 1. - on;
     let a = |v: f32| (v * 255.).round() as u8;
     if off > 0. {
+        let off_fill = if pal.light { 0xdcd6d2 } else { 0x44352c };
+        c.round(r, radius::TOGGLE, off_fill, a(off), false, false);
         if hover {
             c.round(r, radius::TOGGLE, pal.ink, (alpha::HOVER as f32 * off) as u8, false, false);
         }
-        c.stroke(inflate(r, -0.5), radius::TOGGLE - 0.5, pal.strong, a(off), 1.);
+        c.stroke(inflate(r, -0.5), radius::TOGGLE - 0.5, pal.stroke, (pal.stroke_alpha as f32 * off) as u8, 1.);
     }
     if on > 0. {
         c.round(r, radius::TOGGLE, pal.accent, a(on), false, false);
     }
-    let knob = if hover { 14. } else { 12. };
+    let knob = if hover { 19. } else { 18. };
     let cy = (r[1] + r[3]) * 0.5;
-    let x0 = r[0] + 4. + knob * 0.5;
-    let x1 = r[2] - 4. - knob * 0.5;
+    let x0 = r[0] + 3. + knob * 0.5;
+    let x1 = r[2] - 3. - knob * 0.5;
     let cx = x0 + (x1 - x0) * on;
     let k = [cx - knob * 0.5, cy - knob * 0.5, cx + knob * 0.5, cy + knob * 0.5];
-    if off > 0. {
-        c.round(k, knob * 0.5, pal.dim, a(off), false, false);
-    }
-    if on > 0. {
-        c.round(k, knob * 0.5, pal.on_accent, a(on), false, false);
-    }
+    c.round([k[0], k[1] + 1., k[2], k[3] + 1.], knob * 0.5, 0x000000, 38, false, false);
+    c.round(k, knob * 0.5, 0xffffff, 255, false, false);
 }
 
 impl Painter<'_> {
     fn hit(&mut self, rect: [f32; 4], target: Target) {
         self.hits.push(Hit { rect, target });
     }
+
     fn state(&self, target: Target) -> Interaction {
         if self.pressed == Some(target) {
             Interaction::Pressed
@@ -94,7 +88,40 @@ impl Painter<'_> {
             Interaction::Rest
         }
     }
-    /// Card background for a row; `state` washes the whole card.
+
+    /// Unified macOS Sequoia Inset Grouped Glass Container drawn once per contiguous group.
+    pub fn group_container(&self, bounds: [f32; 4], dividers_y: &[f32]) {
+        let r = shift(bounds);
+        self.c.round(r, radius::CARD, self.pal.card, 255, false, false);
+        self.c.stroke(
+            inflate(r, -0.5),
+            radius::CARD - 0.5,
+            self.pal.stroke,
+            self.pal.stroke_alpha,
+            1.,
+        );
+        // Subtle top specular hairline on dark glass
+        if !self.pal.light {
+            self.c.line(
+                &[(r[0] + radius::CARD, r[1] + 0.7), (r[2] - radius::CARD, r[1] + 0.7)],
+                0xffffff,
+                26,
+                1.,
+            );
+        }
+        // Crisp 1px inset hairline dividers between grouped rows
+        for &dy in dividers_y {
+            let y = dy - metrics::HEADER;
+            self.c.line(
+                &[(r[0] + metrics::CARD_PAD, y), (r[2] - metrics::CARD_PAD, y)],
+                self.pal.stroke,
+                self.pal.stroke_alpha.saturating_sub(2),
+                1.,
+            );
+        }
+    }
+
+    /// Standalone card background (used for Widget cards).
     fn card(&self, r: [f32; 4], corner: f32, state: Interaction) {
         let fill = match state {
             Interaction::Rest => self.pal.card,
@@ -105,7 +132,24 @@ impl Painter<'_> {
         self.c
             .stroke(inflate(r, -0.5), corner - 0.5, self.pal.stroke, self.pal.stroke_alpha, 1.);
     }
-    /// A toggle switch, or a placeholder overlay while it animates.
+
+    /// Subtle row hover/press highlight inside a grouped glass container.
+    fn group_row_wash(&self, r: [f32; 4], state: Interaction) {
+        let alpha_v = match state {
+            Interaction::Rest => return,
+            Interaction::Hover => alpha::HOVER,
+            Interaction::Pressed => alpha::PRESSED,
+        };
+        self.c.round(
+            [r[0] + 4., r[1] + 3., r[2] - 4., r[3] - 3.],
+            10.,
+            self.pal.ink,
+            alpha_v,
+            false,
+            false,
+        );
+    }
+
     fn switch(&mut self, id: u32, r: [f32; 4], value: bool, hover: bool) {
         if self.animating.contains(&id) {
             self.overlays.push(SwitchOverlay { id, rect: r, hover });
@@ -117,21 +161,21 @@ impl Painter<'_> {
     pub fn subtitle(&self, subtitle: &str) {
         let x0 = self.area.x0 + metrics::ROW_INSET;
         let x1 = self.area.x1 - metrics::ROW_INSET;
-        self.c.text(subtitle, shift([x0, 48., x1, 70.]), text::SUBTITLE, false, self.pal.dim, 0);
+        self.c.text(subtitle, shift([x0, 50., x1, 72.]), text::SUBTITLE, false, self.pal.dim, 0);
     }
-    /// Title and description at the top of a navigation page.
+
     pub fn page_title(&self, title: &str, description: &str) {
         let x0 = self.area.x0 + metrics::ROW_INSET;
         let x1 = self.area.x1 - metrics::ROW_INSET;
         self.c.text_weighted(
             title,
-            shift([x0, 52., x1, 86.]),
+            shift([x0, 54., x1, 88.]),
             text::PAGE_TITLE,
-            text::SEMIBOLD,
+            700,
             self.pal.ink,
             0,
         );
-        self.c.text(description, shift([x0, 86., x1, 106.]), text::SUBTITLE, false, self.pal.dim, 0);
+        self.c.text(description, shift([x0, 88., x1, 108.]), text::SUBTITLE, false, self.pal.dim, 0);
     }
 
     pub fn row(&mut self, row: &Row, bounds: [f32; 4]) {
@@ -139,10 +183,10 @@ impl Painter<'_> {
         match row {
             Row::Section(label) => self.c.text_weighted(
                 label,
-                [r[0] + 2., r[1] + 10., r[2], r[1] + 34.],
+                [r[0] + 6., r[1] + 8., r[2], r[1] + 30.],
                 text::GROUP,
                 text::SEMIBOLD,
-                self.pal.ink,
+                self.pal.dim,
                 0,
             ),
             Row::Widget {
@@ -177,7 +221,7 @@ impl Painter<'_> {
             Row::Button { id, label, color } => self.button(r, *id, label, *color),
             Row::Note(note) => self.c.text_wrap(
                 note,
-                [r[0] + 4., r[1] + 4., r[2] - 4., r[3]],
+                [r[0] + 6., r[1] + 4., r[2] - 6., r[3]],
                 text::NOTE,
                 text::REGULAR,
                 self.pal.dim,
@@ -203,7 +247,6 @@ impl Painter<'_> {
         let [x0, y, x1, _] = r;
         self.card(r, radius::WIDGET_CARD, Interaction::Rest);
         let tile = [x0 + 14., y + 14., x0 + 70., y + 58.];
-        // SAFETY: `dc` is the live content-cache DC for the duration of the paint.
         let mini = unsafe { Canvas::new(self.dc, self.dpi) };
         mini.transform_about([tile[0], tile[1]], 0.5, 0.);
         super::preview::widget_preview(
@@ -214,7 +257,7 @@ impl Painter<'_> {
             0xffffff,
         );
         drop(mini);
-        let sw = [x1 - 16. - metrics::TOGGLE_WIDTH, y + 16., x1 - 16., y + 16. + metrics::TOGGLE_HEIGHT];
+        let sw = [x1 - 16. - metrics::TOGGLE_WIDTH, y + 15., x1 - 16., y + 15. + metrics::TOGGLE_HEIGHT];
         c.text_weighted(label, [x0 + 82., y + 13., sw[0] - 8., y + 35.], text::LABEL, text::SEMIBOLD, pal.ink, 0);
         c.text(hint, [x0 + 82., y + 36., x1 - 16., y + 56.], text::HINT, false, pal.dim, 0);
         let toggle = Target::Toggle(id);
@@ -223,9 +266,9 @@ impl Painter<'_> {
         self.hit(inflate(sw, 8.), toggle);
 
         if settings_id != 0 {
-            let caption = tr("Settings", "Cài đặt");
-            let width = (layout::text_width(caption, text::CONTROL) + 28.).max(72.);
-            let b = [x0 + 14., y + 72., x0 + 14. + width, y + 100.];
+            let caption = tr("Customize", "Tuỳ chỉnh");
+            let width = (layout::text_width(caption, text::CONTROL) + 28.).max(76.);
+            let b = [x0 + 14., y + 74., x0 + 14. + width, y + 102.];
             let target = Target::Button(settings_id);
             let fill = match self.state(target) {
                 Interaction::Rest => pal.control,
@@ -234,11 +277,11 @@ impl Painter<'_> {
             };
             c.round(b, radius::CONTROL, fill, 255, false, false);
             c.stroke(inflate(b, -0.5), radius::CONTROL - 0.5, pal.stroke, pal.stroke_alpha, 1.);
-            c.text(caption, b, text::CONTROL, false, pal.ink, 1);
+            c.text_weighted(caption, b, text::CONTROL, text::SEMIBOLD, pal.ink, 1);
             self.hit(b, target);
         }
         if pin_id != 0 {
-            let b = [x1 - 44., y + 71., x1 - 14., y + 101.];
+            let b = [x1 - 44., y + 73., x1 - 14., y + 103.];
             let target = Target::Toggle(pin_id);
             let wash = match (self.state(target), pinned) {
                 (Interaction::Pressed, _) => alpha::PRESSED,
@@ -262,7 +305,7 @@ impl Painter<'_> {
     fn toggle(&mut self, r: [f32; 4], id: u32, label: &str, hint: &str, value: bool) {
         let target = Target::Toggle(id);
         let state = self.state(target);
-        self.card(r, radius::CARD, state);
+        self.group_row_wash(r, state);
         let pal = self.pal;
         let cy = (r[1] + r[3]) * 0.5;
         let sw = [
@@ -271,14 +314,12 @@ impl Painter<'_> {
             r[2] - metrics::CARD_PAD,
             cy + metrics::TOGGLE_HEIGHT * 0.5,
         ];
-        let status = if value { tr("On", "Bật") } else { tr("Off", "Tắt") };
-        self.c.text(status, [sw[0] - 60., cy - 11., sw[0] - 10., cy + 11.], text::VALUE, false, pal.dim, 2);
-        let text_right = sw[0] - 70.;
+        let text_right = sw[0] - 14.;
         let x = r[0] + metrics::CARD_PAD;
         if hint.is_empty() {
-            self.c.text(label, [x, cy - 11., text_right, cy + 11.], text::LABEL, false, pal.ink, 0);
+            self.c.text_weighted(label, [x, cy - 11., text_right, cy + 11.], text::LABEL, text::REGULAR, pal.ink, 0);
         } else {
-            self.c.text(label, [x, r[1] + 11., text_right, r[1] + 32.], text::LABEL, false, pal.ink, 0);
+            self.c.text_weighted(label, [x, r[1] + 11., text_right, r[1] + 32.], text::LABEL, text::SEMIBOLD, pal.ink, 0);
             self.c.text(hint, [x, r[1] + 33., text_right, r[1] + 52.], text::HINT, false, pal.dim, 0);
         }
         self.switch(id, sw, value, state != Interaction::Rest);
@@ -289,35 +330,39 @@ impl Painter<'_> {
     fn slider(&mut self, r: [f32; 4], id: u32, label: &str, value: f32, min: f32, max: f32, suffix: &str) {
         let target = Target::Slider(id);
         let state = self.state(target);
-        self.card(r, radius::CARD, Interaction::Rest);
         let (c, pal) = (self.c, self.pal);
         let cy = (r[1] + r[3]) * 0.5;
         let value_right = r[2] - metrics::CARD_PAD;
         let value_left = value_right - metrics::SLIDER_VALUE_WIDTH;
         let rail_right = value_left - 12.;
-        let rail_width = metrics::SLIDER_MAX_WIDTH.min((r[2] - r[0]) * 0.45);
+        let rail_width = metrics::SLIDER_MAX_WIDTH.min((r[2] - r[0]) * 0.44);
         let rail_left = rail_right - rail_width;
-        c.text(label, [r[0] + metrics::CARD_PAD, cy - 11., rail_left - 16., cy + 11.], text::LABEL, false, pal.ink, 0);
-        c.text(&format!("{}{suffix}", value.round()), [value_left, cy - 11., value_right, cy + 11.], text::VALUE, false, pal.ink, 2);
+
+        c.text(label, [r[0] + metrics::CARD_PAD, cy - 11., rail_left - 14., cy + 11.], text::LABEL, false, pal.ink, 0);
+        // Compact pill value readout
+        let val_pill = [value_left + 4., cy - 11., value_right, cy + 11.];
+        c.round(val_pill, 6., pal.well, 210, false, false);
+        c.text_weighted(&format!("{}{suffix}", value.round()), val_pill, text::VALUE - 0.5, text::SEMIBOLD, pal.ink, 1);
+
         let ratio = if max > min {
             ((value - min) / (max - min)).clamp(0., 1.)
         } else {
             0.
         };
         let fx = rail_left + rail_width * ratio;
-        c.round([rail_left, cy - 2., rail_right, cy + 2.], 2., pal.strong, alpha::RAIL, false, false);
+        c.round([rail_left, cy - 2.5, rail_right, cy + 2.5], 2.5, pal.strong, alpha::RAIL, false, false);
         if fx > rail_left + 0.5 {
-            c.round([rail_left, cy - 2., fx, cy + 2.], 2., pal.accent, 255, false, false);
+            c.round([rail_left, cy - 2.5, fx, cy + 2.5], 2.5, pal.accent, 255, false, false);
         }
-        let thumb = [fx - 10., cy - 10., fx + 10., cy + 10.];
-        c.round(thumb, 10., pal.control, 255, false, false);
-        c.stroke(inflate(thumb, -0.5), 9.5, pal.stroke, pal.stroke_alpha.saturating_mul(2), 1.);
-        let inner = match state {
-            Interaction::Rest => 6.,
-            Interaction::Hover => 7.,
-            Interaction::Pressed => 5.,
+        // Floating white macOS circular thumb
+        let rad = match state {
+            Interaction::Rest => 8.5,
+            Interaction::Hover => 9.5,
+            Interaction::Pressed => 9.0,
         };
-        c.round([fx - inner, cy - inner, fx + inner, cy + inner], inner, pal.accent, 255, false, false);
+        c.round([fx - rad, cy - rad + 1., fx + rad, cy + rad + 1.], rad, 0x000000, 44, false, false);
+        c.round([fx - rad, cy - rad, fx + rad, cy + rad], rad, 0xffffff, 255, false, false);
+        c.stroke([fx - rad, cy - rad, fx + rad, cy + rad], rad, pal.accent, if state != Interaction::Rest { 160 } else { 40 }, 1.2);
         self.hit(
             [rail_left - SLIDER_HIT_PAD, cy - 14., rail_right + SLIDER_HIT_PAD, cy + 14.],
             target,
@@ -325,7 +370,6 @@ impl Painter<'_> {
     }
 
     fn choices(&mut self, r: [f32; 4], id: u32, label: &str, selected: &str, options: &[Choice]) {
-        self.card(r, radius::CARD, Interaction::Rest);
         let (c, pal) = (self.c, self.pal);
         let style = layout::choice_style(label, options, r[2] - r[0]);
         let x = r[0] + metrics::CARD_PAD;
@@ -343,13 +387,13 @@ impl Painter<'_> {
                 let seg = [sx, cy - 13., sx + width, cy + 13.];
                 let target = Target::Choice(id, i);
                 if option.key == selected {
-                    c.round(seg, radius::CONTROL, pal.accent, 255, false, false);
+                    c.round(seg, radius::CONTROL - 1., pal.accent, 255, false, false);
                     c.text_weighted(&option.label, seg, text::CONTROL, text::SEMIBOLD, pal.on_accent, 1);
                 } else {
                     match self.state(target) {
                         Interaction::Rest => {}
-                        Interaction::Hover => c.round(seg, radius::CONTROL, pal.ink, alpha::HOVER, false, false),
-                        Interaction::Pressed => c.round(seg, radius::CONTROL, pal.ink, alpha::PRESSED, false, false),
+                        Interaction::Hover => c.round(seg, radius::CONTROL - 1., pal.ink, alpha::HOVER, false, false),
+                        Interaction::Pressed => c.round(seg, radius::CONTROL - 1., pal.ink, alpha::PRESSED, false, false),
                     }
                     c.text(&option.label, seg, text::CONTROL, false, pal.ink, 1);
                 }
@@ -358,7 +402,7 @@ impl Painter<'_> {
             }
             return;
         }
-        c.text(label, [x, r[1] + 12., r[2] - metrics::CARD_PAD, r[1] + 32.], text::LABEL, false, pal.ink, 0);
+        c.text_weighted(label, [x, r[1] + 13., r[2] - metrics::CARD_PAD, r[1] + 33.], text::LABEL, text::SEMIBOLD, pal.ink, 0);
         let cols = layout::choice_columns(self.area.width());
         let (cell_h, gap) = layout::grid_cell(style);
         let inner = r[2] - r[0] - metrics::CARD_PAD * 2.;
@@ -405,34 +449,48 @@ impl Painter<'_> {
         let chosen = option.key == selected
             || (option.key == "custom" && crate::surface::custom_color(selected).is_some());
         if chosen {
-            c.stroke(inflate(r, 2.5), radius::CONTROL + 2.5, pal.accent, 255, 2.);
+            c.stroke(inflate(r, 2.5), radius::CONTROL + 2.5, pal.accent, 255, 2.2);
         } else if state != Interaction::Rest {
             c.stroke(inflate(r, 1.5), radius::CONTROL + 1.5, pal.ink, 90, 1.);
         }
-        c.text(&option.label, r, text::CONTROL, chosen, ink, 1);
+        c.text_weighted(&option.label, r, text::CONTROL, if chosen { text::SEMIBOLD } else { text::REGULAR }, ink, 1);
     }
 
     fn template(&self, r: [f32; 4], option: &Choice, selected: bool, state: Interaction) {
         let (c, pal) = (self.c, self.pal);
-        c.round(r, radius::CARD, pal.well, 255, false, false);
+        let corner = 12.;
+        c.round(r, corner, pal.well, 255, false, false);
         if let Some(kind) = option.preview {
-            crate::widget_templates::preview(c, [r[0] + 7., r[1] + 7., r[2] - 7., r[3] - 26.], kind, &option.key);
+            crate::widget_templates::preview(c, [r[0] + 7., r[1] + 7., r[2] - 7., r[3] - 28.], kind, &option.key);
+            if crate::store_pro::is_pro_template(kind, &option.key) {
+                let locked = !crate::store_pro::template_available(kind, &option.key);
+                let badge = [r[2] - 42., r[1] + 9., r[2] - 10., r[1] + 24.];
+                let col = if locked { 0x0b9ef5 } else { 0x58d130 };
+                c.round(badge, 7.5, col, 236, false, false);
+                c.text_weighted("PRO", badge, 8.5, 700, 0xffffff, 1);
+            }
         }
-        let caption = [r[0] + 6., r[3] - 24., r[2] - 6., r[3] - 4.];
+        // Checkmark pill on active template
+        if selected {
+            let chk = [r[0] + 9., r[1] + 9., r[0] + 25., r[1] + 25.];
+            c.round(chk, 8., pal.accent, 245, false, false);
+            c.text_weighted("✓", chk, 10., 700, 0xffffff, 1);
+        }
+        let caption = [r[0] + 6., r[3] - 25., r[2] - 6., r[3] - 5.];
         c.text_weighted(
             &option.label,
             caption,
             text::TILE,
             if selected { text::SEMIBOLD } else { text::REGULAR },
-            pal.ink,
+            if selected { pal.ink } else { pal.dim },
             1,
         );
         if selected {
-            c.stroke(inflate(r, -1.), radius::CARD - 1., pal.accent, 255, 2.);
+            c.stroke(inflate(r, -1.), corner - 1., pal.accent, 255, 2.2);
         } else if state != Interaction::Rest {
-            c.stroke(inflate(r, -0.5), radius::CARD - 0.5, pal.strong, 160, 1.);
+            c.stroke(inflate(r, -0.5), corner - 0.5, pal.strong, 175, 1.1);
         } else {
-            c.stroke(inflate(r, -0.5), radius::CARD - 0.5, pal.stroke, pal.stroke_alpha, 1.);
+            c.stroke(inflate(r, -0.5), corner - 0.5, pal.stroke, pal.stroke_alpha, 1.);
         }
     }
 
@@ -441,23 +499,23 @@ impl Painter<'_> {
         let state = self.state(target);
         let (c, pal) = (self.c, self.pal);
         if let Some(color) = color {
-            let b = [r[0], r[1] + 4., r[2], r[3] - 4.];
-            c.round(b, radius::CONTROL, color, 255, false, false);
+            let b = [r[0], r[1] + 3., r[2], r[3] - 3.];
+            c.round(b, radius::CONTROL + 2., color, 255, false, false);
             match state {
                 Interaction::Rest => {}
-                Interaction::Hover => c.round(b, radius::CONTROL, 0xffffff, 30, false, false),
-                Interaction::Pressed => c.round(b, radius::CONTROL, 0x000000, 40, false, false),
+                Interaction::Hover => c.round(b, radius::CONTROL + 2., 0xffffff, 28, false, false),
+                Interaction::Pressed => c.round(b, radius::CONTROL + 2., 0x000000, 42, false, false),
             }
-            let ink = if crate::contrast::luminance(color) > 0.35 { 0x1b1b1b } else { 0xffffff };
+            let ink = if crate::contrast::luminance(color) > 0.42 { 0x1b1b1b } else { 0xffffff };
             c.text_weighted(label, b, text::LABEL, text::SEMIBOLD, ink, 1);
             self.hit(b, target);
             return;
         }
-        self.card(r, radius::CARD, state);
+        self.group_row_wash(r, state);
         let cy = (r[1] + r[3]) * 0.5;
         c.text(label, [r[0] + metrics::CARD_PAD, cy - 11., r[2] - 44., cy + 11.], text::LABEL, false, pal.ink, 0);
         let gx = r[2] - metrics::CARD_PAD - 6.;
-        c.line(&[(gx - 4., cy - 5.), (gx + 1., cy), (gx - 4., cy + 5.)], pal.dim, 230, 1.3);
+        c.line(&[(gx - 4., cy - 5.), (gx + 1., cy), (gx - 4., cy + 5.)], pal.dim, 230, 1.4);
         self.hit(r, target);
     }
 
@@ -477,34 +535,39 @@ impl Painter<'_> {
     }
 }
 
-/// Fixed window chrome: surface, edge, title and close glyph.
+/// Fixed window chrome: Liquid Glass window shell, specular rim, title, and circular close pill.
 pub(super) fn chrome(c: &Canvas, w: f32, h: f32, title: &str, pal: Palette) {
     c.round([0., 0., w, h], radius::WINDOW, pal.surface, 255, false, false);
-    c.stroke([0.5, 0.5, w - 0.5, h - 0.5], radius::WINDOW - 0.5, pal.stroke, pal.stroke_alpha + 8, 1.);
-    c.text_weighted(title, [20., 8., w - 60., 40.], text::TITLE, text::SEMIBOLD, pal.ink, 0);
+    c.coating([0., 0., w, h], radius::WINDOW);
+    c.stroke([0.5, 0.5, w - 0.5, h - 0.5], radius::WINDOW - 0.5, pal.stroke, pal.stroke_alpha + 14, 1.1);
+    c.text_weighted(title, [22., 10., w - 60., 40.], text::TITLE, text::SEMIBOLD, pal.ink, 0);
+    // Subtle circular frosted close pill on top-right
+    c.round(close_rect(w), 14., pal.ink, 18, false, false);
     close_glyph(c, w, pal.dim);
 }
+
 pub(super) fn close_rect(w: f32) -> [f32; 4] {
-    [w - 44., 8., w - 8., 40.]
+    [w - 40., 11., w - 12., 39.]
 }
+
 fn close_glyph(c: &Canvas, w: f32, color: u32) {
-    let (cx, cy) = (w - 26., 24.);
-    c.line(&[(cx - 5., cy - 5.), (cx + 5., cy + 5.)], color, 230, 1.2);
-    c.line(&[(cx + 5., cy - 5.), (cx - 5., cy + 5.)], color, 230, 1.2);
+    let (cx, cy) = (w - 26., 25.);
+    c.line(&[(cx - 4.5, cy - 4.5), (cx + 4.5, cy + 4.5)], color, 235, 1.4);
+    c.line(&[(cx + 4.5, cy - 4.5), (cx - 4.5, cy + 4.5)], color, 235, 1.4);
 }
-/// Hover / press wash of the close button, drawn on the frame.
+
 pub(super) fn close_highlight(c: &Canvas, w: f32, pal: Palette, pressed: bool) {
     c.round(
         close_rect(w),
-        radius::CONTROL,
+        14.,
         pal.ink,
-        if pressed { alpha::PRESSED } else { alpha::HOVER },
+        if pressed { alpha::PRESSED + 12 } else { alpha::HOVER + 14 },
         false,
         false,
     );
     close_glyph(c, w, pal.ink);
 }
-/// Title-bar regions that close the window.
+
 pub(super) fn chrome_hits(w: f32) -> [Hit; 1] {
     [Hit {
         rect: close_rect(w),

@@ -53,11 +53,33 @@ pub fn owned() -> bool {
 }
 
 pub fn pro_face(key: &str) -> bool {
-    matches!(key, "studio-analog" | "neon-flip" | "minimal-digital")
+    !matches!(key, "lumen" | "paper")
 }
 
 pub fn face_available(key: &str) -> bool {
     !pro_face(key) || owned()
+}
+
+/// Unified Free vs Pro template gate across ALL Lumina Widgets:
+/// Every widget offers 2 clean, simple templates for Free users; all rich,
+/// artistic, 120Hz, and studio templates belong to Lumina Pro.
+pub fn is_pro_template(preview: crate::widget_templates::Preview, key: &str) -> bool {
+    use crate::widget_templates::Preview;
+    match preview {
+        Preview::Clock => pro_face(key),
+        Preview::Timer => !matches!(key, "standard" | "compact"),
+        Preview::Music => !matches!(key, "standard" | "compact"),
+        Preview::Calendar => !matches!(key, "lumen" | "agenda"),
+        Preview::Weather | Preview::Monitor | Preview::Power => {
+            !matches!(key, "standard" | "compact")
+        }
+        Preview::Notes => !matches!(key, "lumen" | "index"),
+        Preview::Controls | Preview::Dock | Preview::Layout => false,
+    }
+}
+
+pub fn template_available(preview: crate::widget_templates::Preview, key: &str) -> bool {
+    !is_pro_template(preview, key) || crate::desktop_mode::config::has_pro_access()
 }
 
 pub struct StorePro {

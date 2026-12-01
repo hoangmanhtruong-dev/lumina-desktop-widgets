@@ -1,4 +1,4 @@
-# Lumina Desktop Widgets · Microsoft Store Submission (v1.0.0)
+# Lumina Desktop Widgets · Microsoft Store Submission (v1.0.1)
 
 | Partner Center field | Value |
 |---|---|
@@ -7,8 +7,8 @@
 | Store ID | `9N1538015F2P` |
 | Identity name | `MTDStudio.LuminaDesktopWidgets` |
 | Publisher ID in manifest | `CN=F6CFEAEE-C755-4C7E-BDC5-FD89DA169656` |
-| Package | [LuminaDesktopWidgets-1.0.0-x64.msix](../../native-dock/target/LuminaDesktopWidgets-1.0.0-x64.msix) |
-| Package version | `1.0.0.0` |
+| Package | [LuminaDesktopWidgets-1.0.1-x64.msix](../../native-dock/target/LuminaDesktopWidgets-1.0.1-x64.msix) |
+| Package version | `1.0.1.0` |
 | Pricing | Free with optional one-time `lumina_pro` add-on |
 | Listings | English (`en-US`) and Vietnamese (`vi-VN`) |
 | Privacy policy URL | https://mtruongforwork.github.io/lumina-desktop-widgets-support/privacy.html |
