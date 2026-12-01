@@ -30,7 +30,7 @@ impl Drop for Handle {
 pub(super) const USER_AGENT: &str = concat!(
     "LuminaDesktopWidgets/",
     env!("CARGO_PKG_VERSION"),
-    " (https://github.com/mtruongforwork/LuminaDock)"
+    " (https://github.com/hoangmanhtruong-dev/lumina-desktop-widgets)"
 );
 
 pub(super) struct Response {

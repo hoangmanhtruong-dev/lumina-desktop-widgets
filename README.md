@@ -8,8 +8,8 @@
 <br>
 *A native Rust, macOS‑inspired dock and desktop widget suite for Windows 10/11 x64.*
 
-[![Release](https://img.shields.io/github/v/release/mtruongforwork/lumina-desktop-widgets?label=release)](https://github.com/mtruongforwork/lumina-desktop-widgets/releases/latest)
-[![Build](https://github.com/mtruongforwork/lumina-desktop-widgets/actions/workflows/portable.yml/badge.svg)](https://github.com/mtruongforwork/lumina-desktop-widgets/actions/workflows/portable.yml)
+[![Release](https://img.shields.io/github/v/release/hoangmanhtruong-dev/lumina-desktop-widgets?label=release)](https://github.com/hoangmanhtruong-dev/lumina-desktop-widgets/releases/latest)
+[![Build](https://github.com/hoangmanhtruong-dev/lumina-desktop-widgets/actions/workflows/portable.yml/badge.svg)](https://github.com/hoangmanhtruong-dev/lumina-desktop-widgets/actions/workflows/portable.yml)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4)
 ![Rust](https://img.shields.io/badge/built%20with-Rust-B7410E)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE.txt)
@@ -72,7 +72,7 @@ lấy trực tiếp từ Microsoft Store.
 | Kênh | Cách cài | Cập nhật |
 |---|---|---|
 | **Microsoft Store** (khuyên dùng) | Tìm *Lumina Desktop Widgets* (Store ID `9N1538015F2P`) | Store tự quản lý |
-| **Portable ZIP** | Tải `Lumen-<version>-windows-x86_64.zip` ở [Releases](https://github.com/mtruongforwork/lumina-desktop-widgets/releases/latest), giải nén vào thư mục có quyền ghi, chạy `Lumen.exe` | General Settings → Updates |
+| **Portable ZIP** | Tải `Lumen-<version>-windows-x86_64.zip` ở [Releases](https://github.com/hoangmanhtruong-dev/lumina-desktop-widgets/releases/latest), giải nén vào thư mục có quyền ghi, chạy `Lumen.exe` | General Settings → Updates |
 
 Bản portable không cần cài Python, Node, Rust hay Visual Studio. Đây là bản
 chưa ký số, nên Windows SmartScreen có thể cảnh báo ở lần chạy đầu.
